@@ -13,6 +13,7 @@
 #include <display_device/retry_scheduler.h>
 #include <display_device/settings_manager_interface.h>
 #include <mutex>
+#include <numeric>
 #include <regex>
 
 // local includes
@@ -368,7 +369,12 @@ namespace display_device {
         case refresh_rate_option_e::automatic:
           {
             if (session.fps >= 0) {
-              config.m_refresh_rate = Rational {static_cast<unsigned int>(session.fps), 1000};
+              // The client FPS is provided in millihertz (FPS * 1000) to support fractional refresh rates.
+              // Reduce the fraction (e.g. 60000/1000 -> 60/1), so that the value stays comparable with the
+              // integer FPS values that are used for display mode remapping.
+              const auto fps_millihertz {static_cast<unsigned int>(session.fps)};
+              const auto divisor {std::gcd(fps_millihertz, 1000U)};
+              config.m_refresh_rate = Rational {fps_millihertz / divisor, 1000U / divisor};
             } else {
               BOOST_LOG(error) << "FPS value provided by client session config is invalid: " << session.fps;
               return false;
