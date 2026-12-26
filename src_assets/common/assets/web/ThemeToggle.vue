@@ -10,37 +10,35 @@ onMounted(() => {
 
 <template>
   <div class="dropdown bd-mode-toggle">
-    <a class="nav-link dropdown-toggle align-items-center"
+    <button class="ap-icon-btn"
             id="bd-theme"
             type="button"
             aria-expanded="false"
             data-bs-toggle="dropdown"
-            aria-label="{{ $t('navbar.toggle_theme') }} ({{ $t('navbar.theme_auto') }})">
-      <span class="bi my-1 theme-icon-active"><i class="fa-solid fa-circle-half-stroke"></i></span>
-      <span id="bd-theme-text">{{ $t('navbar.toggle_theme') }}</span>
-    </a>
+            :title="$t('navbar.toggle_theme')"
+            :aria-label="$t('navbar.toggle_theme')">
+      <span class="theme-icon-active"><i class="fa-solid fa-circle-half-stroke"></i></span>
+      <span id="bd-theme-text" class="visually-hidden">{{ $t('navbar.toggle_theme') }}</span>
+    </button>
     <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="bd-theme-text">
       <li>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="light" aria-pressed="false">
-          <i class="bi me-2 theme-icon fas fa-fw fa-solid fa-sun"></i>
+        <button type="button" class="dropdown-item d-flex align-items-center gap-2" data-bs-theme-value="light" aria-pressed="false">
+          <i class="fa-solid fa-fw fa-sun"></i>
           {{ $t('navbar.theme_light') }}
         </button>
       </li>
       <li>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="dark" aria-pressed="false">
-          <i class="bi me-2 theme-icon fas fa-fw fa-solid fa-moon"></i>
+        <button type="button" class="dropdown-item d-flex align-items-center gap-2" data-bs-theme-value="dark" aria-pressed="false">
+          <i class="fa-solid fa-fw fa-moon"></i>
           {{ $t('navbar.theme_dark') }}
         </button>
       </li>
       <li>
-        <button type="button" class="dropdown-item d-flex align-items-center active" data-bs-theme-value="auto" aria-pressed="true">
-          <i class="bi me-2 theme-icon fas fa-fw fa-solid fa-circle-half-stroke"></i>
+        <button type="button" class="dropdown-item d-flex align-items-center gap-2 active" data-bs-theme-value="auto" aria-pressed="true">
+          <i class="fa-solid fa-fw fa-circle-half-stroke"></i>
           {{ $t('navbar.theme_auto') }}
         </button>
       </li>
     </ul>
   </div>
 </template>
-
-<style scoped>
-</style>

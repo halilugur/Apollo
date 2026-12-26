@@ -156,6 +156,18 @@ BUILD_VERSION=0.4.9 bash scripts/windows_build.sh
 Individual steps can be selected with `configure`, `build`, `test` and `package`, e.g.
 `bash scripts/windows_build.sh build test`. A development version (`0.0.0`) is built when `BUILD_VERSION` is not set.
 
+#### Working on the web UI
+The web UI can be built and looked at without a running Apollo. The preview serves the built pages together with a
+mocked API, so nothing it shows comes from the real host.
+
+```bash
+npm run build
+npm run preview
+```
+
+Then open `http://localhost:47991`. The mocked state can be switched with `/__mock/scenario/idle`, `streaming`,
+`driver-failed` or `fresh`, and the locale with e.g. `/__mock/locale/tr`.
+
 ### Package
 
 @tabs{

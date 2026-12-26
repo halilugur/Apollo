@@ -8,10 +8,6 @@
           width: 200px;
         }
 
-        .monospace {
-          font-family: monospace;
-        }
-
         .cover-finder {}
 
         .cover-finder .cover-results {
@@ -52,19 +48,9 @@
           object-fit: cover;
         }
 
-        .config-page {
-          padding: 1em;
-          border: 1px solid #dee2e6;
-          border-top: none;
-        }
-
-        td {
-          padding: 0 0.5em;
-        }
-
         .env-table td {
           padding: 0.25em;
-          border-bottom: rgba(0, 0, 0, 0.25) 1px solid;
+          border-bottom: 1px solid var(--ap-line);
           vertical-align: top;
         }
 
@@ -72,43 +58,66 @@
           min-width: 150px;
         }
 
-        .pre-wrap {
-          white-space: pre-wrap;
+        .app-row {
+          cursor: grab;
         }
 
-        .dragover {
-          border-top: 2px solid #ffc400;
+        .app-row .app-grip {
+          color: var(--ap-line-strong);
+        }
+
+        .app-row:hover .app-grip {
+          color: var(--ap-muted);
+        }
+
+        .dragover > td {
+          box-shadow: inset 0 2px 0 var(--ap-accent);
         }
       </style>
 </head>
 
-<body id="app" v-cloak>
+<body id="app" class="ap-shell" v-cloak>
   <Navbar></Navbar>
   <div class="container">
-    <div class="my-4" v-if="!showEditForm">
+    <header class="ap-page-head" v-if="!showEditForm">
+      <div>
         <h1>{{ $t('apps.applications_title') }}</h1>
-        <div>{{ $t('apps.applications_desc') }}</div>
-        <div>{{ $t('apps.applications_reorder_desc') }}</div>
-        <div class="pre-wrap">{{ $t('apps.applications_tips') }}</div>
-    </div>
-    <div class="my-4" v-else>
+        <p>{{ $t('apps.applications_desc') }}</p>
+      </div>
+      <div class="ap-page-actions">
+        <button class="btn btn-secondary" @click="alphabetizeApps" :disabled="actionDisabled" v-if="!listReordered">
+          <i class="fas fa-arrow-down-a-z"></i> {{ $t('apps.alphabetize') }}
+        </button>
+        <button class="btn btn-success" @click="saveOrder" :disabled="actionDisabled" v-if="listReordered">
+          <i class="fas fa-floppy-disk"></i> {{ $t('apps.save_order') }}
+        </button>
+        <button class="btn btn-primary" @click="newApp" :disabled="actionDisabled">
+          <i class="fas fa-plus"></i> {{ $t('apps.add_new') }}
+        </button>
+      </div>
+    </header>
+    <header class="ap-page-head" v-else>
+      <div>
         <h1>{{ editForm.name || "&lt; NO NAME &gt;"}}</h1>
-        <div>
-          <button @click="showEditForm = false" class="btn btn-secondary me-2 mt-2">
-            <i class="fas fa-xmark"></i> {{ $t('_common.cancel') }}
-          </button>
-          <button class="btn btn-primary me-2 mt-2" :disabled="actionDisabled || !editForm.name.trim()" @click="save">
-            <i class="fas fa-floppy-disk"></i> {{ $t('_common.save') }}
-          </button>
-          <button class="btn btn-success mt-2" @click="exportLauncherFile(editForm)" :disabled="!editForm.uuid">
-            <i class="fas fa-arrow-up-from-bracket"></i> {{ $t('apps.export_launcher_file') }}
-          </button>
-        </div>
-    </div>
-    <div class="card p-4" v-if="!showEditForm">
-      <table class="table">
+      </div>
+      <div class="ap-page-actions">
+        <button @click="showEditForm = false" class="btn btn-secondary">
+          <i class="fas fa-xmark"></i> {{ $t('_common.cancel') }}
+        </button>
+        <button class="btn btn-secondary" @click="exportLauncherFile(editForm)" :disabled="!editForm.uuid">
+          <i class="fas fa-arrow-up-from-bracket"></i> {{ $t('apps.export_launcher_file') }}
+        </button>
+        <button class="btn btn-primary" :disabled="actionDisabled || !editForm.name.trim()" @click="save">
+          <i class="fas fa-floppy-disk"></i> {{ $t('_common.save') }}
+        </button>
+      </div>
+    </header>
+    <section class="card" v-if="!showEditForm">
+      <div class="table-responsive">
+      <table class="table table-hover">
         <thead>
           <tr>
+            <th scope="col" style="width: 1%"></th>
             <th scope="col">{{ $t('apps.name') }}</th>
             <th scope="col" class="text-end actions-col">{{ $t('apps.actions') }}</th>
           </tr>
@@ -117,6 +126,7 @@
           <tr
             v-for="(app,i) in apps"
             :key="app.uuid"
+            class="app-row"
             :class="{dragover: app.dragover}"
             draggable="true"
             @dragstart="onDragStart($event, i)"
@@ -126,18 +136,22 @@
             @dragend="onDragEnd()"
             @drop="onDrop($event, app, i)"
           >
-            <td @dblclick="exportLauncherFile(app)">{{app.name || ' '}}</td>
-            <td v-if="app.uuid" class="text-end">
-              <button class="btn btn-primary me-1" :disabled="actionDisabled" @click="editApp(app)">
-                <i class="fas fa-edit"></i>
+            <td class="ps-3"><i class="fas fa-grip-vertical app-grip"></i></td>
+            <td @dblclick="exportLauncherFile(app)">
+              <span class="ap-row-title d-inline">{{app.name || ' '}}</span>
+              <span class="ap-pill ms-2" data-state="live" v-if="currentApp === app.uuid"><span class="ap-dot"></span><span>{{ $t('apps.running') }}</span></span>
+            </td>
+            <td v-if="app.uuid" class="text-end text-nowrap pe-3">
+              <button class="btn btn-secondary ap-btn-icon me-1" :disabled="actionDisabled" :title="$t('apps.edit')" :aria-label="$t('apps.edit')" @click="editApp(app)">
+                <i class="fas fa-pen"></i>
               </button>
-              <button class="btn btn-danger me-1" :disabled="actionDisabled" @click="showDeleteForm(app)">
+              <button class="btn btn-danger ap-btn-icon me-1" :disabled="actionDisabled" :title="$t('apps.delete')" :aria-label="$t('apps.delete')" @click="showDeleteForm(app)">
                 <i class="fas fa-trash"></i>
               </button>
-              <button class="btn btn-warning" :disabled="actionDisabled" @click="closeApp()" v-if="currentApp === app.uuid">
+              <button class="btn btn-warning ap-btn-icon" :disabled="actionDisabled" :title="$t('apps.stop')" :aria-label="$t('apps.stop')" @click="closeApp()" v-if="currentApp === app.uuid">
                 <i class="fas fa-stop"></i>
               </button>
-              <a class="btn btn-success" :disabled="actionDisabled" @click.prevent="launchApp(event, app)" :href="'art://launch?host_uuid=' + hostUUID + '&host_name=' + hostName + '&app_uuid=' + app.uuid + '&app_name=' + app.name" v-else>
+              <a class="btn btn-success ap-btn-icon" :disabled="actionDisabled" :title="$t('apps.launch')" :aria-label="$t('apps.launch')" @click.prevent="launchApp(event, app)" :href="'art://launch?host_uuid=' + hostUUID + '&host_name=' + hostName + '&app_uuid=' + app.uuid + '&app_name=' + app.name" v-else>
                 <i class="fas fa-play"></i>
               </a>
             </td>
@@ -145,19 +159,13 @@
           </tr>
         </tbody>
       </table>
-      <div class="mt-2">
-        <button class="btn btn-primary" @click="newApp" :disabled="actionDisabled">
-          <i class="fas fa-plus"></i> {{ $t('apps.add_new') }}
-        </button>
-        <button class="btn btn-secondary float-end" @click="alphabetizeApps" :disabled="actionDisabled" v-if="!listReordered">
-          <i class="fas fa-sort-alpha-up"></i> {{ $t('apps.alphabetize') }}
-        </button>
-        <button class="btn btn-warning float-end" @click="saveOrder" :disabled="actionDisabled" v-if="listReordered">
-          <i class="fas fa-floppy-disk"></i> {{ $t('apps.save_order') }}
-        </button>
       </div>
-    </div>
-    <div class="edit-form card mt-2" v-else>
+      <div class="card-footer small ap-card-lead">
+        <div>{{ $t('apps.applications_reorder_desc') }}</div>
+        <div class="pre-wrap">{{ $t('apps.applications_tips') }}</div>
+      </div>
+    </section>
+    <div class="edit-form card" v-else>
       <div class="p-4">
         <!-- Application Name -->
         <div class="mb-3">
@@ -509,8 +517,8 @@
         </div>
 
         <!-- Save buttons -->
-        <div class="d-flex">
-          <button @click="showEditForm = false" class="btn btn-secondary me-2">
+        <div class="ap-savebar justify-content-end">
+          <button @click="showEditForm = false" class="btn btn-secondary">
             <i class="fas fa-xmark"></i> {{ $t('_common.cancel') }}
           </button>
           <button class="btn btn-primary" :disabled="actionDisabled || !editForm.name.trim()" @click="save">

@@ -2,139 +2,162 @@
 <html lang="en" data-bs-theme="auto">
 
 <head>
-      <%- header %>
-      <style>
-        .troubleshooting-logs {
-          white-space: pre;
-          font-family: monospace;
-          overflow: auto;
-          max-height: 500px;
-          min-height: 500px;
-          font-size: 16px;
-          position: relative;
-        }
-
-        .copy-icon {
-          position: absolute;
-          top: 8px;
-          right: 8px;
-          padding: 8px;
-          cursor: pointer;
-          color: rgba(0, 0, 0, 1);
-          appearance: none;
-          border: none;
-          background: none;
-        }
-
-        .copy-icon:hover {
-          color: rgba(0, 0, 0, 0.75);
-        }
-
-        .copy-icon:active {
-          color: rgba(0, 0, 0, 1);
-        }
-      </style>
+  <%- header %>
 </head>
 
-<body id="app" v-cloak>
+<body id="app" class="ap-shell" v-cloak>
   <Navbar></Navbar>
   <div class="container">
-    <h1 class="my-4">{{ $t('troubleshooting.troubleshooting') }}</h1>
-    <!-- Force Close App -->
-    <div class="card p-2 my-4">
-      <div class="card-body">
-        <h2 id="close_apps">{{ $t('troubleshooting.force_close') }}</h2>
-        <br>
-        <p>{{ $t('troubleshooting.force_close_desc') }}</p>
-        <div class="alert alert-success" v-if="closeAppStatus === true">
-          {{ $t('troubleshooting.force_close_success') }}
-        </div>
-        <div class="alert alert-danger" v-if="closeAppStatus === false">
-          {{ $t('troubleshooting.force_close_error') }}
-        </div>
-        <div>
-          <button class="btn btn-warning" :disabled="closeAppPressed" @click="closeApp">
-            {{ $t('troubleshooting.force_close') }}
-          </button>
-        </div>
+    <header class="ap-page-head">
+      <div>
+        <h1>{{ $t('troubleshooting.troubleshooting') }}</h1>
+        <p>{{ $t('troubleshooting.subtitle') }}</p>
+      </div>
+    </header>
+
+    <div class="row row-cols-1 row-cols-md-2 g-4 mb-4">
+      <!-- Force Close App -->
+      <div class="col">
+        <section class="card h-100">
+          <div class="card-header">
+            <i class="fas fa-stop"></i>
+            <h2 id="close_apps">{{ $t('troubleshooting.force_close') }}</h2>
+          </div>
+          <div class="card-body d-flex flex-column gap-3">
+            <p class="ap-card-lead mb-0">{{ $t('troubleshooting.force_close_desc') }}</p>
+            <div class="alert alert-success mb-0" v-if="closeAppStatus === true">
+              {{ $t('troubleshooting.force_close_success') }}
+            </div>
+            <div class="alert alert-danger mb-0" v-if="closeAppStatus === false">
+              {{ $t('troubleshooting.force_close_error') }}
+            </div>
+            <div class="mt-auto">
+              <button class="btn btn-warning" :disabled="closeAppPressed" @click="closeApp">
+                {{ $t('troubleshooting.force_close') }}
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+      <!-- Restart Apollo -->
+      <div class="col">
+        <section class="card h-100">
+          <div class="card-header">
+            <i class="fas fa-rotate-right"></i>
+            <h2 id="restart">{{ $t('troubleshooting.restart_apollo') }}</h2>
+          </div>
+          <div class="card-body d-flex flex-column gap-3">
+            <p class="ap-card-lead mb-0">{{ $t('troubleshooting.restart_apollo_desc') }}</p>
+            <div class="alert alert-success mb-0" v-if="serverRestarting">
+              {{ $t('troubleshooting.restart_apollo_success') }}
+            </div>
+            <div class="mt-auto">
+              <button class="btn btn-warning" :disabled="serverQuitting || serverRestarting" @click="restart">
+                {{ $t('troubleshooting.restart_apollo') }}
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+      <!-- Quit Apollo -->
+      <div class="col">
+        <section class="card h-100">
+          <div class="card-header">
+            <i class="fas fa-power-off"></i>
+            <h2 id="quit">{{ $t('troubleshooting.quit_apollo') }}</h2>
+          </div>
+          <div class="card-body d-flex flex-column gap-3">
+            <p class="ap-card-lead mb-0">{{ $t('troubleshooting.quit_apollo_desc') }}</p>
+            <div class="alert alert-success mb-0" v-if="serverQuit">
+              {{ $t('troubleshooting.quit_apollo_success') }}
+            </div>
+            <div class="alert alert-success mb-0" v-if="serverQuitting">
+              {{ $t('troubleshooting.quit_apollo_success_ongoing') }}
+            </div>
+            <div class="mt-auto">
+              <button class="btn btn-danger" :disabled="serverQuitting || serverRestarting" @click="quit">
+                {{ $t('troubleshooting.quit_apollo') }}
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+      <!-- Reset persistent display device settings -->
+      <div class="col" v-if="platform === 'windows'">
+        <section class="card h-100">
+          <div class="card-header">
+            <i class="fas fa-display"></i>
+            <h2 id="dd_reset">{{ $t('troubleshooting.dd_reset') }}</h2>
+          </div>
+          <div class="card-body d-flex flex-column gap-3">
+            <p class="ap-card-lead mb-0 pre-wrap">{{ $t('troubleshooting.dd_reset_desc') }}</p>
+            <div class="alert alert-success mb-0" v-if="ddResetStatus === true">
+              {{ $t('troubleshooting.dd_reset_success') }}
+            </div>
+            <div class="alert alert-danger mb-0" v-if="ddResetStatus === false">
+              {{ $t('troubleshooting.dd_reset_error') }}
+            </div>
+            <div class="mt-auto">
+              <button class="btn btn-warning" :disabled="ddResetPressed" @click="ddResetPersistence">
+                {{ $t('troubleshooting.dd_reset') }}
+              </button>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
-    <!-- Restart Apollo -->
-    <div class="card p-2 my-4">
-      <div class="card-body">
-        <h2 id="restart">{{ $t('troubleshooting.restart_apollo') }}</h2>
-        <br>
-        <p>{{ $t('troubleshooting.restart_apollo_desc') }}</p>
-        <div class="alert alert-success" v-if="serverRestarting">
-          {{ $t('troubleshooting.restart_apollo_success') }}
-        </div>
-        <div>
-          <button class="btn btn-warning" :disabled="serverQuitting || serverRestarting" @click="restart">
-            {{ $t('troubleshooting.restart_apollo') }}
-          </button>
-        </div>
-      </div>
-    </div>
-    <!-- Quit Apollo -->
-    <div class="card p-2 my-4">
-      <div class="card-body">
-        <h2 id="quit">{{ $t('troubleshooting.quit_apollo') }}</h2>
-        <br>
-        <p>{{ $t('troubleshooting.quit_apollo_desc') }}</p>
-        <div class="alert alert-success" v-if="serverQuit">
-          {{ $t('troubleshooting.quit_apollo_success') }}
-        </div>
-        <div class="alert alert-success" v-if="serverQuitting">
-          {{ $t('troubleshooting.quit_apollo_success_ongoing') }}
-        </div>
-        <div>
-          <button class="btn btn-warning" :disabled="serverQuitting || serverRestarting" @click="quit">
-            {{ $t('troubleshooting.quit_apollo') }}
-          </button>
-        </div>
-      </div>
-    </div>
-    <!-- Reset persistent display device settings -->
-    <div class="card p-2 my-4" v-if="platform === 'windows'">
-      <div class="card-body">
-        <h2 id="dd_reset">{{ $t('troubleshooting.dd_reset') }}</h2>
-        <br>
-        <p style="white-space: pre-line">{{ $t('troubleshooting.dd_reset_desc') }}</p>
-        <div class="alert alert-success" v-if="ddResetStatus === true">
-          {{ $t('troubleshooting.dd_reset_success') }}
-        </div>
-        <div class="alert alert-danger" v-if="ddResetStatus === false">
-          {{ $t('troubleshooting.dd_reset_error') }}
-        </div>
-        <div>
-          <button class="btn btn-warning" :disabled="ddResetPressed" @click="ddResetPersistence">
-            {{ $t('troubleshooting.dd_reset') }}
-          </button>
-        </div>
-      </div>
-    </div>
+
     <!-- Logs -->
-    <div class="card p-2 my-4">
-      <div class="card-body">
+    <section class="card">
+      <div class="card-header">
+        <i class="fas fa-terminal"></i>
         <h2 id="logs">{{ $t('troubleshooting.logs') }}</h2>
-        <br>
-        <div class="d-flex justify-content-between align-items-baseline py-2">
-          <p>{{ $t('troubleshooting.logs_desc') }}</p>
-          <input type="text" class="form-control" v-model="logFilter" :placeholder="$t('troubleshooting.logs_find')" style="width: 300px">
+        <div class="ap-card-actions">
+          <div class="nav ap-segmented" role="group" :aria-label="$t('troubleshooting.logs')">
+            <button type="button" class="nav-link" v-for="level in ['all', 'warnings', 'errors']" :key="level"
+                    :class="{ active: logLevel === level }" @click="logLevel = level">
+              {{ $t('troubleshooting.logs_level_' + level) }}
+            </button>
+          </div>
+          <input type="search" class="form-control form-control-sm" id="log-filter" v-model="logFilter"
+                 :placeholder="$t('troubleshooting.logs_find')" :aria-label="$t('troubleshooting.logs_find')" style="width: 220px">
+          <button type="button" class="btn btn-secondary btn-sm" @click="copyLogs">
+            <i class="fas" :class="copied ? 'fa-check' : 'fa-copy'"></i> {{ copied ? $t('troubleshooting.logs_copied') : $t('troubleshooting.logs_copy') }}
+          </button>
         </div>
-        <div>
-          <div class="troubleshooting-logs">
-            <button class="copy-icon"><i class="fas fa-copy " @click="copyLogs"></i></button>{{actualLogs}}
+      </div>
+      <div class="card-body">
+        <p class="ap-card-lead">
+          {{ $t('troubleshooting.logs_desc') }}
+          <span v-if="hiddenEntries > 0">{{ $t('troubleshooting.logs_truncated', { shown: visibleEntries.length, total: visibleEntries.length + hiddenEntries }) }}</span>
+        </p>
+        <div class="ap-console" ref="console">
+          <div class="ap-console-empty" v-if="logs === null">{{ $t('apps.loading') }}</div>
+          <div class="ap-console-empty" v-else-if="!visibleEntries.length">{{ $t('troubleshooting.logs_empty') }}</div>
+          <div class="ap-console-line" v-for="(entry, index) in visibleEntries" :key="index" :data-level="entry.level">
+            <span class="ap-console-time">{{ entry.timestamp }}</span>
+            <span class="ap-console-level">{{ entry.level }}</span>
+            <span class="ap-console-text">{{ entry.text }}</span>
           </div>
         </div>
       </div>
-    </div>
+    </section>
   </div>
 
   <script type="module">
-    import { createApp } from 'vue'
+    import { createApp, nextTick } from 'vue'
     import { initApp } from './init'
     import Navbar from './Navbar.vue'
+    import { parseLogs } from './status'
+
+    // The log can grow to thousands of entries, rendering all of them makes the page sluggish
+    const maxVisibleEntries = 1500
+
+    const levelFilters = {
+      all: null,
+      warnings: ['Warning', 'Error', 'Fatal'],
+      errors: ['Error', 'Fatal'],
+    }
 
     const app = createApp({
       components: {
@@ -148,9 +171,11 @@
           closeAppStatus: null,
           ddResetPressed: false,
           ddResetStatus: null,
-          logs: 'Loading...',
+          logs: null,
           logFilter: null,
+          logLevel: 'all',
           logInterval: null,
+          copied: false,
           serverRestarting: false,
           serverQuitting: false,
           serverQuit: false,
@@ -158,26 +183,55 @@
         };
       },
       computed: {
-        actualLogs() {
-          if (!this.logFilter) return this.logs;
-          let lines = this.logs.split("\n");
-          lines = lines.filter(x => x.indexOf(this.logFilter) !== -1);
-          return lines.join("\n");
-        }
+        entries() {
+          return parseLogs(this.logs);
+        },
+        matchingEntries() {
+          const levels = levelFilters[this.logLevel];
+          const needle = (this.logFilter || '').toLowerCase();
+          return this.entries.filter(entry => {
+            if (levels && !levels.includes(entry.level)) {
+              return false;
+            }
+            return !needle || `${entry.timestamp} ${entry.level} ${entry.text}`.toLowerCase().includes(needle);
+          });
+        },
+        visibleEntries() {
+          return this.matchingEntries.slice(-maxVisibleEntries);
+        },
+        hiddenEntries() {
+          return this.matchingEntries.length - this.visibleEntries.length;
+        },
+      },
+      watch: {
+        // Keep showing the newest entries, unless the user scrolled up to read older ones
+        visibleEntries() {
+          const el = this.$refs.console;
+          const atBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+          if (atBottom) {
+            nextTick(() => {
+              if (this.$refs.console) {
+                this.$refs.console.scrollTop = this.$refs.console.scrollHeight;
+              }
+            });
+          }
+        },
       },
       created() {
-        fetch("/api/config")
+        fetch("./api/config", { credentials: 'include' })
           .then((r) => r.json())
           .then((r) => {
             this.platform = r.platform;
           });
 
         this.logInterval = setInterval(() => {
-          this.refreshLogs();
+          if (!document.hidden) {
+            this.refreshLogs();
+          }
         }, 5000);
         this.refreshLogs();
       },
-      beforeDestroy() {
+      beforeUnmount() {
         clearInterval(this.logInterval);
       },
       methods: {
@@ -222,7 +276,16 @@
             });
         },
         copyLogs() {
-          navigator.clipboard.writeText(this.actualLogs);
+          // What is copied is what the filters match, not only the part that is rendered
+          const text = this.matchingEntries
+            .map(entry => `[${entry.timestamp}]: ${entry.level ? entry.level + ': ' : ''}${entry.text}`)
+            .join("\n");
+          navigator.clipboard.writeText(text).then(() => {
+            this.copied = true;
+            setTimeout(() => {
+              this.copied = false;
+            }, 2000);
+          });
         },
         restart() {
           this.serverRestarting = true;
@@ -276,7 +339,7 @@
         },
         ddResetPersistence() {
           this.ddResetPressed = true;
-          fetch("/api/reset-display-device-persistence", {
+          fetch("./api/reset-display-device-persistence", {
             credentials: 'include',
             method: 'POST',
             headers: {

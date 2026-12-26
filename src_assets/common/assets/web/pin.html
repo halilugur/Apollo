@@ -5,101 +5,132 @@
   <%- header %>
 
   <script type="text/javascript" src="/assets/js/qrcode.min.js"></script>
-  <style scoped type="text/css">
-    .content-container {
-      padding-top: 2em;
+  <style>
+    .ap-qr {
+      display: flex;
+      justify-content: center;
     }
 
-    .pin-tab-bar {
-      margin-bottom: 2em !important;
+    .ap-qr > div {
+      border-radius: 8px;
+    }
+
+    .ap-otp {
+      padding: 14px;
+      border: 1px dashed var(--ap-line-strong);
+      border-radius: 10px;
+      background: var(--ap-surface-2);
+      color: var(--ap-ink);
+      font-family: var(--ap-mono);
+      font-size: 2rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      line-height: 1.2;
+      overflow-wrap: anywhere;
+      text-align: center;
+    }
+
+    .ap-perm-groups {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 16px;
     }
   </style>
 </head>
 
-<body id="app" v-cloak>
+<body id="app" class="ap-shell" v-cloak>
   <Navbar></Navbar>
-  <div id="content" class="container content-container d-flex flex-column align-items-center">
-    <ul class="nav nav-pills pin-tab-bar justify-content-center">
-      <li class="nav-item">
-        <a class="nav-link" :class="{active: currentTab !== '#PIN'}" href="#OTP" @click.prevent="switchTab('OTP')">{{ $t('pin.otp_pairing') }}</a>
-      </li>
-      <li class="nav-item">
-        <a class="nav-link" :class="{active: currentTab === '#PIN'}" href="#PIN" @click.prevent="switchTab('PIN')">{{ $t('pin.pin_pairing') }}</a>
-      </li>
-    </ul>
-    <form v-if="currentTab === '#PIN'" class="form d-flex flex-column align-items-center" id="form" @submit.prevent="registerDevice">
-      <div class="card flex-column d-flex p-4 mb-4">
-        <input type="text" pattern="\d*" :placeholder="`${$t('navbar.pin')}`" autofocus id="pin-input" class="form-control mt-2" required />
-        <input type="text" :placeholder="`${$t('pin.device_name')}`" id="name-input" class="form-control my-4" />
-        <button class="btn btn-primary">{{ $t('pin.send') }}</button>
+  <div id="content" class="container">
+    <header class="ap-page-head">
+      <div>
+        <h1>{{ $t('pin.title') }}</h1>
+        <p>{{ $t('pin.subtitle') }}</p>
       </div>
-      <div id="status"></div>
-    </form>
-    <form v-else class="form d-flex flex-column align-items-center" @submit.prevent="requestOTP">
-      <div class="card flex-column d-flex p-4 mb-4">
-        <div v-show="editingHost || (otp && hostAddr)" id="qrRef"></div>
-        <p v-if="editingHost || (otp && hostAddr)" class="text-center text-secondary"><a class="text-secondary" :href="deepLink">art://{{ hostAddr }}:{{ hostPort }}</a> <i class="fas fa-fw fa-pen-to-square" @click="editHost"></i></p>
-        <h1 class="mb-4 text-center">{{ otp && otp || '????' }}</h1>
-        <div v-if="editingHost" class="d-flex flex-column align-items-stretch">
-          <input type="text" placeholder="HOST" v-model="hostAddr" autofocus class="form-control mt-2" />
-          <input type="text" placeholder="PORT" v-model="hostPort" class="form-control my-4" />
-          <button class="btn btn-primary" :disabled="!this.canSaveHost" @click.prevent="saveHost">{{ $t('_common.save') }}</button>
-        </div>
-        <div v-else class="d-flex flex-column align-items-stretch">
-          <input type="text" pattern="[0-9a-zA-Z]{4,}" :placeholder="`${$t('pin.otp_passphrase')}`" v-model="passphrase" required autofocus class="form-control mt-2" />
-          <input type="text" :placeholder="`${$t('pin.device_name')}`" v-model="deviceName" class="form-control my-4" />
-          <button class="btn btn-primary">{{ $t('pin.generate_pin') }}</button>
+    </header>
+    <div class="row g-4 align-items-start">
+    <div class="col-lg-5 col-xl-4">
+    <section class="card">
+      <div class="card-header">
+        <i class="fas fa-link"></i>
+        <h2>{{ $t('pin.pair_device') }}</h2>
+        <div class="ap-card-actions">
+          <div class="nav ap-segmented">
+            <a class="nav-link" :class="{active: currentTab !== '#PIN'}" href="#OTP" @click.prevent="switchTab('OTP')">{{ $t('pin.otp_pairing') }}</a>
+            <a class="nav-link" :class="{active: currentTab === '#PIN'}" href="#PIN" @click.prevent="switchTab('PIN')">{{ $t('pin.pin_pairing') }}</a>
+          </div>
         </div>
       </div>
-      <div v-if="otpMessage" class="alert" :class="['alert-' + otpStatus]">{{ otpMessage }}</div>
-      <div class="alert alert-info">{{ $t('pin.otp_msg') }}</div>
-    </form>
-    <div class="alert alert-warning">
-      <b>{{ $t('_common.warning') }}</b> {{ $t('pin.warning_msg') }}
-    </div>
-    <!-- Manage Clients -->
-    <div class="card my-4 align-self-stretch">
       <div class="card-body">
-        <div class="p-2">
-          <div class="d-flex justify-content-end align-items-center">
-            <h2 id="unpair" class="me-auto">{{ $t('pin.device_management') }}</h2>
-            <button class="btn btn-danger" :disabled="unpairAllPressed" @click="unpairAll">
-              {{ $t('pin.unpair_all') }}
-            </button>
-          </div>
-          <br />
-          <p class="mb-0">{{ $t('pin.device_management_desc') }}</p>
-          <p class="mb-0">{{ $t('pin.device_management_warning') }} <a href="https://github.com/ClassicOldSong/Apollo/wiki/Permission-System" target="_blank">{{ $t('_common.learn_more') }}</a></p>
-          <div id="apply-alert" class="alert alert-success d-flex align-items-center mt-3" :style="{ 'display': (showApplyMessage ? 'flex !important': 'none !important') }">
+        <form v-if="currentTab === '#PIN'" class="d-grid gap-3" id="form" @submit.prevent="registerDevice">
+          <input type="text" pattern="\d*" :placeholder="`${$t('navbar.pin')}`" autofocus id="pin-input" class="form-control" required />
+          <input type="text" :placeholder="`${$t('pin.device_name')}`" id="name-input" class="form-control" />
+          <button class="btn btn-primary">{{ $t('pin.send') }}</button>
+          <div id="status"></div>
+        </form>
+        <form v-else class="d-grid gap-3" @submit.prevent="requestOTP">
+          <div v-show="editingHost || (otp && hostAddr)" id="qrRef" class="ap-qr"></div>
+          <p v-if="editingHost || (otp && hostAddr)" class="text-center text-secondary mb-0"><a class="text-secondary" :href="deepLink">art://{{ hostAddr }}:{{ hostPort }}</a> <i class="fas fa-fw fa-pen-to-square" role="button" @click="editHost"></i></p>
+          <div class="ap-otp">{{ otp && otp || '????' }}</div>
+          <template v-if="editingHost">
+            <input type="text" placeholder="HOST" v-model="hostAddr" autofocus class="form-control" />
+            <input type="text" placeholder="PORT" v-model="hostPort" class="form-control" />
+            <button class="btn btn-primary" :disabled="!this.canSaveHost" @click.prevent="saveHost">{{ $t('_common.save') }}</button>
+          </template>
+          <template v-else>
+            <input type="text" pattern="[0-9a-zA-Z]{4,}" :placeholder="`${$t('pin.otp_passphrase')}`" v-model="passphrase" required autofocus class="form-control" />
+            <input type="text" :placeholder="`${$t('pin.device_name')}`" v-model="deviceName" class="form-control" />
+            <button class="btn btn-primary">{{ $t('pin.generate_pin') }}</button>
+          </template>
+          <div v-if="otpMessage" class="alert mb-0" :class="['alert-' + otpStatus]">{{ otpMessage }}</div>
+          <div class="alert alert-info mb-0">{{ $t('pin.otp_msg') }}</div>
+        </form>
+      </div>
+      <div class="card-footer small">
+        <b>{{ $t('_common.warning') }}</b> {{ $t('pin.warning_msg') }}
+      </div>
+    </section>
+    </div>
+    <div class="col-lg-7 col-xl-8">
+    <!-- Manage Clients -->
+    <section class="card">
+      <div class="card-header">
+        <i class="fas fa-tablet-screen-button"></i>
+        <h2 id="unpair">{{ $t('pin.device_management') }}</h2>
+        <div class="ap-card-actions">
+          <button class="btn btn-danger btn-sm" :disabled="unpairAllPressed" @click="unpairAll">
+            {{ $t('pin.unpair_all') }}
+          </button>
+        </div>
+      </div>
+      <div class="card-body">
+          <p class="mb-1 ap-card-lead">{{ $t('pin.device_management_desc') }}</p>
+          <p class="mb-0 ap-card-lead">{{ $t('pin.device_management_warning') }} <a href="https://github.com/ClassicOldSong/Apollo/wiki/Permission-System" target="_blank">{{ $t('_common.learn_more') }}</a></p>
+          <div id="apply-alert" class="alert alert-success d-flex align-items-center mt-3 mb-0" :style="{ 'display': (showApplyMessage ? 'flex !important': 'none !important') }">
             <div class="me-2"><b>{{ $t('_common.success') }}</b> {{ $t('pin.unpair_single_success') }}</div>
-            <button class="btn btn-success ms-auto apply" @click="clickedApplyBanner">{{ $t('_common.dismiss') }}</button>
+            <button class="btn btn-success btn-sm ms-auto apply" @click="clickedApplyBanner">{{ $t('_common.dismiss') }}</button>
           </div>
-          <div class="alert alert-success mt-3" v-if="unpairAllStatus === true">
+          <div class="alert alert-success mt-3 mb-0" v-if="unpairAllStatus === true">
             {{ $t('pin.unpair_all_success') }}
           </div>
-          <div class="alert alert-danger mt-3" v-if="unpairAllStatus === false">
+          <div class="alert alert-danger mt-3 mb-0" v-if="unpairAllStatus === false">
             {{ $t('pin.unpair_all_error') }}
           </div>
-        </div>
       </div>
-      <ul id="client-list" class="list-group list-group-flush list-group-item-light" v-if="clients && clients.length > 0">
+      <ul id="client-list" class="list-group list-group-flush" v-if="clients && clients.length > 0">
         <template v-for="client in clients" class="list-group-item d-flex align-items-center">
-          <div v-if="client.editing" class="list-group-item d-flex align-items-stretch flex-column">
-            <div class="d-flex align-items-center">
-              <div class="p-2 flex-grow-1 d-flex align-items-center">
-                <span class="badge" :class="client.editPerm >= 0x04000000 ? 'bg-danger' : 'bg-primary'">
-                  [ {{permToStr(client.editPerm)}} ]
-                </span>
-                &nbsp;
-                <input v-model="client.editName" @keyup.enter="saveClient(client)" class="form-control flex-grow-1" type="text" :placeholder="$t('pin.device_name')">
-              </div>
-              <div class="me-2 btn btn-success" @click="saveClient(client)"><i class="fas fa-check"></i></div>
-              <div class="me-2 btn btn-secondary" @click="cancelEdit(client)"><i class="fas fa-times"></i></div>
+          <div v-if="client.editing" class="list-group-item d-flex align-items-stretch flex-column gap-3">
+            <div class="d-flex align-items-center gap-2">
+              <span class="badge" :class="client.editPerm >= 0x04000000 ? 'bg-danger' : 'bg-primary'">
+                {{permToStr(client.editPerm)}}
+              </span>
+              <input v-model="client.editName" @keyup.enter="saveClient(client)" class="form-control flex-grow-1" type="text" :placeholder="$t('pin.device_name')">
+              <button type="button" class="btn btn-success ap-btn-icon" :title="$t('_common.save')" :aria-label="$t('_common.save')" @click="saveClient(client)"><i class="fas fa-check"></i></button>
+              <button type="button" class="btn btn-secondary ap-btn-icon" :title="$t('_common.cancel')" :aria-label="$t('_common.cancel')" @click="cancelEdit(client)"><i class="fas fa-times"></i></button>
             </div>
-            <div class="align-items-top d-flex flex-row justify-content-center">
-              <div v-for="group in permissionGroups" class="d-flex flex-column mx-2">
-                <div class="mx-2">{{ group.name }}:</div>
-                <button v-for="perm in group.permissions" class="my-1 btn btn-sm" :disabled="isSuppressed(client.editPerm, perm.name, perm.suppressed_by)" :class="(isSuppressed(client.editPerm, perm.name, perm.suppressed_by) || checkPermission(client.editPerm, perm.name)) ? 'btn-success' : 'btn-outline-secondary'" @click="togglePermission(client, perm.name)">
+            <div class="ap-perm-groups">
+              <div v-for="group in permissionGroups" class="d-flex flex-column">
+                <div class="form-label">{{ group.name }}</div>
+                <button v-for="perm in group.permissions" type="button" class="my-1 btn btn-sm" :disabled="isSuppressed(client.editPerm, perm.name, perm.suppressed_by)" :class="(isSuppressed(client.editPerm, perm.name, perm.suppressed_by) || checkPermission(client.editPerm, perm.name)) ? 'btn-success' : 'btn-outline-secondary'" @click="togglePermission(client, perm.name)">
                   {{ $t(`permissions.${perm.name}`) }}
                 </button>
               </div>
@@ -148,7 +179,7 @@
 
             <!-- connect/disconnect commands -->
             <div class="mb-3 mt-2 d-flex flex-column" v-for="cmdType in ['do', 'undo']" v-if="client.editAllowClientCommands">
-              <label class="mb-0 orm-label">{{ $t(`pin.client_${cmdType}_cmd`) }}</label>
+              <label class="mb-0 form-label">{{ $t(`pin.client_${cmdType}_cmd`) }}</label>
               <div class="form-text">{{ $t(`pin.client_${cmdType}_cmd_desc`) }} <a href="https://github.com/ClassicOldSong/Apollo/wiki/Client-Commands" target="_blank">{{ $t('_common.learn_more') }}</a></div>
               <table class="mt-2 table" v-if="client[`edit_${cmdType}`].length > 0">
                 <thead>
@@ -171,39 +202,43 @@
                       <label :for="`client-${cmdType}-cmd-admin-${i}`" class="form-check-label">{{ $t('_common.elevated') }}</label>
                     </div>
                   </td>
-                  <td>
-                    <button class="btn btn-danger me-2" @click="removeCmd(client[`edit_${cmdType}`], i)">
+                  <td class="text-nowrap">
+                    <button type="button" class="btn btn-danger ap-btn-icon me-1" @click="removeCmd(client[`edit_${cmdType}`], i)">
                       <i class="fas fa-trash"></i>
                     </button>
-                    <button class="btn btn-success" @click="addCmd(client[`edit_${cmdType}`], i)">
+                    <button type="button" class="btn btn-success ap-btn-icon" @click="addCmd(client[`edit_${cmdType}`], i)">
                       <i class="fas fa-plus"></i>
                     </button>
                   </td>
                 </tr>
                 </tbody>
               </table>
-              <button class="ms-0 mt-2 btn btn-success" style="margin: 0 auto" @click="addCmd(client[`edit_${cmdType}`], -1)">
-                &plus; {{ $t('config.add') }}
+              <button type="button" class="mt-2 btn btn-secondary btn-sm align-self-start" @click="addCmd(client[`edit_${cmdType}`], -1)">
+                <i class="fas fa-plus"></i> {{ $t('config.add') }}
               </button>
             </div>
           </div>
-          <div v-else class="list-group-item d-flex align-items-center">
-            <div class="p-2 flex-grow-1 d-flex align-items-center">
-              <span class="badge" :class="client.perm >= 0x04000000 ? 'bg-danger' : 'bg-primary'">
-                [ {{permToStr(client.perm)}} ]
-              </span>
-              &nbsp;
-              <span class="me-2">{{client.name != "" ? client.name : $t('pin.unpair_single_unknown')}}</span>
+          <div v-else class="list-group-item d-flex align-items-center gap-3">
+            <span class="ap-avatar" :data-state="client.connected ? 'live' : 'idle'"><i class="fas fa-tablet-screen-button"></i></span>
+            <div class="ap-row-main">
+              <div class="ap-row-title">{{client.name != "" ? client.name : $t('pin.unpair_single_unknown')}}</div>
+              <div class="ap-row-meta">
+                <span class="badge" :class="client.perm >= 0x04000000 ? 'bg-danger' : 'bg-primary'">{{permToStr(client.perm)}}</span>
+                <span class="ms-2" v-if="client.connected">{{ $t('dashboard.connected') }}</span>
+              </div>
             </div>
-            <div v-if="client.connected" class="me-2 btn btn-warning" @click="disconnectClient(client.uuid)"><i class="fas fa-link-slash"></i></div>
-            <div class="me-2 btn btn-primary" @click="editClient(client)"><i class="fas fa-edit"></i></div>
-            <div class="me-2 btn btn-danger" @click="unpairSingle(client.uuid)"><i class="fas fa-trash"></i></div>
+            <button type="button" v-if="client.connected" class="btn btn-warning ap-btn-icon" :title="$t('pin.disconnect')" :aria-label="$t('pin.disconnect')" @click="disconnectClient(client.uuid)"><i class="fas fa-link-slash"></i></button>
+            <button type="button" class="btn btn-secondary ap-btn-icon" :title="$t('pin.edit')" :aria-label="$t('pin.edit')" @click="editClient(client)"><i class="fas fa-pen"></i></button>
+            <button type="button" class="btn btn-danger ap-btn-icon" :title="$t('pin.unpair')" :aria-label="$t('pin.unpair')" @click="unpairSingle(client.uuid)"><i class="fas fa-trash"></i></button>
           </div>
         </template>
       </ul>
-      <ul v-else class="list-group list-group-flush list-group-item-light">
-        <div class="list-group-item p-3 text-center"><em>{{ $t('pin.unpair_single_no_devices') }}</em></div>
-      </ul>
+      <div class="ap-empty" v-else>
+        <i class="fas fa-link-slash"></i>
+        {{ $t('pin.unpair_single_no_devices') }}
+      </div>
+    </section>
+    </div>
     </div>
   </div>
 </body>

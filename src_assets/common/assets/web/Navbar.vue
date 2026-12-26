@@ -1,86 +1,155 @@
 <template>
-  <nav class="navbar navbar-light navbar-expand-lg navbar-background header">
-    <div class="container">
-      <a class="navbar-brand" href="./" title="Apollo">
-        <img src="/images/logo-apollo-45.png" height="45" alt="Apollo">
-      </a>
-      <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarSupportedContent"
-              aria-controls="navbarSupportedContent" aria-expanded="false" aria-label="Toggle navigation">
-        <span class="navbar-toggler-icon"></span>
-      </button>
-      <div class="collapse navbar-collapse" id="navbarSupportedContent">
-        <ul class="navbar-nav me-auto mb-2 mb-lg-0">
-          <li class="nav-item">
-            <a class="nav-link" href="./"><i class="fas fa-fw fa-home"></i> {{ $t('navbar.home') }}</a>
-          </li>
-          <li class="nav-item">
-            <a class="nav-link" href="./pin"><i class="fas fa-fw fa-unlock"></i> {{ $t('navbar.pin') }}</a>
-          </li>
-          <li class="nav-item">
-            <a class="nav-link" href="./apps"><i class="fas fa-fw fa-stream"></i> {{ $t('navbar.applications') }}</a>
-          </li>
-          <li class="nav-item">
-            <a class="nav-link" href="./config"><i class="fas fa-fw fa-cog"></i> {{ $t('navbar.configuration') }}</a>
-          </li>
-          <li class="nav-item">
-            <a class="nav-link" href="./password"><i class="fas fa-fw fa-user-shield"></i> {{ $t('navbar.password') }}</a>
-          </li>
-          <li class="nav-item">
-            <a class="nav-link" href="./troubleshooting"><i class="fas fa-fw fa-info"></i> {{ $t('navbar.troubleshoot') }}</a>
-          </li>
-          <li class="nav-item">
-            <ThemeToggle/>
-          </li>
-        </ul>
-      </div>
+  <aside class="ap-sidebar" :class="{ open: menuOpen }">
+    <a class="ap-brand" href="./" title="Apollo">
+      <span class="ap-brand-mark"><img src="/images/logo-apollo-45.png" alt=""></span>
+      <span>
+        <span class="ap-brand-name">Apollo</span>
+        <span class="ap-brand-version" v-if="status">v{{ status.version }}</span>
+      </span>
+    </a>
+    <nav class="ap-nav" :aria-label="$t('navbar.navigation')">
+      <template v-for="group in groups" :key="group.id">
+        <div class="ap-nav-label" v-if="group.label">{{ $t(group.label) }}</div>
+        <a v-for="item in group.items"
+           :key="item.id"
+           class="ap-nav-link"
+           :class="{ active: item.id === currentId }"
+           :href="item.href"
+           :aria-current="item.id === currentId ? 'page' : undefined">
+          <i :class="item.icon"></i>
+          <span>{{ $t(item.label) }}</span>
+          <span class="ap-nav-badge" v-if="item.id === 'clients' && connectedCount" data-state="live">{{ connectedCount }}</span>
+        </a>
+      </template>
+    </nav>
+    <div class="ap-sidebar-foot" v-if="status && status.hostName">
+      {{ $t('navbar.host') }}
+      <strong>{{ status.hostName }}</strong>
     </div>
-  </nav>
+  </aside>
+  <div class="ap-backdrop" v-if="menuOpen" @click="menuOpen = false"></div>
+  <header class="ap-topbar">
+    <button type="button"
+            class="ap-icon-btn ap-menu-btn"
+            :aria-label="$t('navbar.menu')"
+            :aria-expanded="menuOpen"
+            @click="menuOpen = !menuOpen">
+      <i class="fas fa-bars"></i>
+    </button>
+    <div class="ap-crumbs">
+      <span>Apollo</span>
+      <i class="fas fa-chevron-right"></i>
+      <strong>{{ $t(currentItem.label) }}</strong>
+    </div>
+    <div class="ap-topbar-end">
+      <a class="ap-pill" data-state="warn" href="./" v-if="driverProblem">
+        <span class="ap-dot"></span>
+        <span>{{ $t('navbar.driver_problem') }}</span>
+      </a>
+      <span class="ap-pill" :data-state="streamState" v-if="status">
+        <span class="ap-dot"></span>
+        <span>{{ streamText }}</span>
+      </span>
+      <ThemeToggle/>
+    </div>
+  </header>
 </template>
 
 <script>
 import ThemeToggle from './ThemeToggle.vue'
+import { fetchServerStatus } from './status'
+
+const groups = [
+  {
+    id: 'overview',
+    items: [
+      { id: 'dashboard', page: '', href: './', icon: 'fas fa-gauge-high', label: 'navbar.dashboard' },
+    ],
+  },
+  {
+    id: 'stream',
+    label: 'navbar.group_stream',
+    items: [
+      { id: 'apps', page: 'apps', href: './apps', icon: 'fas fa-layer-group', label: 'navbar.applications' },
+      { id: 'clients', page: 'pin', href: './pin', icon: 'fas fa-tablet-screen-button', label: 'navbar.clients' },
+    ],
+  },
+  {
+    id: 'system',
+    label: 'navbar.group_system',
+    items: [
+      { id: 'config', page: 'config', href: './config', icon: 'fas fa-sliders', label: 'navbar.configuration' },
+      { id: 'password', page: 'password', href: './password', icon: 'fas fa-key', label: 'navbar.password' },
+      { id: 'troubleshooting', page: 'troubleshooting', href: './troubleshooting', icon: 'fas fa-screwdriver-wrench', label: 'navbar.troubleshoot' },
+    ],
+  },
+]
+
+const items = groups.flatMap(group => group.items)
 
 export default {
   components: { ThemeToggle },
-  created() {
-    console.log("Header mounted!")
+  data() {
+    // The page is the last part of the path, whatever the UI is mounted under
+    const page = document.location.pathname.replace(/\/+$/, '').split('/').pop().replace(/\.html$/, '')
+    const currentItem = items.find(item => item.page === page) || items[0]
+
+    return {
+      groups,
+      currentItem,
+      currentId: currentItem.id,
+      menuOpen: false,
+      status: null,
+      refreshTimer: null,
+    }
+  },
+  computed: {
+    connectedCount() {
+      return this.status ? this.status.connectedClients.length : 0
+    },
+    streamState() {
+      return this.connectedCount ? 'live' : 'idle'
+    },
+    streamText() {
+      const app = this.status.runningApp
+      const name = app && app.name ? ' · ' + app.name : ''
+      if (this.connectedCount) {
+        return this.$t('navbar.status_streaming') + name
+      }
+      if (app) {
+        return this.$t('navbar.status_paused') + name
+      }
+      return this.$t('navbar.status_idle')
+    },
+    driverProblem() {
+      return !!this.status && this.status.platform === 'windows' && this.status.vdisplayStatus !== null && this.status.vdisplayStatus !== 0
+    },
   },
   mounted() {
-    let el = document.querySelector("a[href='" + document.location.pathname + "']");
-    if (el) el.classList.add("active")
-  }
+    document.title = `${this.$t(this.currentItem.label)} · Apollo`
+    this.refresh(Infinity)
+    this.refreshTimer = setInterval(() => {
+      if (!document.hidden) {
+        this.refresh(10000)
+      }
+    }, 15000)
+    document.addEventListener('keydown', this.onKeydown)
+  },
+  beforeUnmount() {
+    clearInterval(this.refreshTimer)
+    document.removeEventListener('keydown', this.onKeydown)
+  },
+  methods: {
+    refresh(maxAge) {
+      fetchServerStatus(maxAge)
+        .then(status => this.status = status)
+        .catch(e => console.error('Failed to load the server status', e))
+    },
+    onKeydown(event) {
+      if (event.key === 'Escape') {
+        this.menuOpen = false
+      }
+    },
+  },
 }
 </script>
-
-<style>
-.navbar-background {
-  background-color: #ffc400
-}
-
-.header .nav-link {
-  color: rgba(0, 0, 0, .65) !important;
-}
-
-.header .nav-link.active {
-  color: rgb(0, 0, 0) !important;
-  font-weight: 500;
-}
-
-.header .nav-link:hover {
-  color: rgb(0, 0, 0) !important;
-  font-weight: 500;
-}
-
-.header .navbar-toggler {
-  color: rgba(var(--bs-dark-rgb), .65) !important;
-  border: var(--bs-border-width) solid rgba(var(--bs-dark-rgb), 0.15) !important;
-}
-
-.header .navbar-toggler-icon {
-  --bs-navbar-toggler-icon-bg: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3e%3cpath stroke='rgba%2833, 37, 41, 0.75%29' stroke-linecap='round' stroke-miterlimit='10' stroke-width='2' d='M4 7h22M4 15h22M4 23h22'/%3e%3c/svg%3e") !important;
-}
-
-.form-control::placeholder {
-  opacity: 0.5;
-}
-</style>

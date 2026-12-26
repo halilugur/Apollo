@@ -3,36 +3,25 @@
 
 <head>
   <%- header %>
-    <style>
-      .config-page {
-        padding: 1em;
-        border: 1px solid #dee2e6;
-        border-top: none;
-      }
-
-      .pre-wrap {
-        white-space: pre-wrap;
-      }
-
-      .buttons {
-        padding: 1em 0;
-      }
-    </style>
 </head>
 
-<body id="app" v-cloak>
+<body id="app" class="ap-shell" v-cloak>
   <Navbar></Navbar>
   <div class="container">
-    <h1 class="my-4">{{ $t('config.configuration') }}</h1>
-    <div class="form" v-if="config">
-      <!-- Header -->
-      <ul class="nav nav-tabs">
-        <li class="nav-item" v-for="tab in tabs" :key="tab.id">
-          <a class="nav-link" :class="{'active': tab.id === currentTab}" href="#"
-            @click="currentTab = tab.id">{{tab.name}}</a>
-        </li>
-      </ul>
+    <header class="ap-page-head">
+      <div>
+        <h1>{{ $t('config.configuration') }}</h1>
+        <p>{{ $t('config.subtitle') }}</p>
+      </div>
+    </header>
+    <div class="form ap-settings" v-if="config">
+      <!-- Sections -->
+      <nav class="nav ap-settings-nav" :aria-label="$t('config.configuration')">
+        <a class="nav-link" v-for="tab in tabs" :key="tab.id" :class="{'active': tab.id === currentTab}"
+          :href="'#' + tab.id" @click.prevent="selectTab(tab.id)">{{tab.name}}</a>
+      </nav>
 
+      <div>
       <!-- General Tab -->
       <general
         v-if="currentTab === 'general'"
@@ -85,18 +74,20 @@
         :config="config"
         :platform="platform">
       </container-encoders>
-    </div>
 
-    <!-- Save and Apply buttons -->
-    <div class="alert alert-success my-4" v-if="saved && !restarted">
-      <b>{{ $t('_common.success') }}</b> {{ $t('config.apply_note') }}
-    </div>
-    <div class="alert alert-success my-4" v-if="restarted">
-      <b>{{ $t('_common.success') }}</b> {{ $t('config.restart_note') }}
-    </div>
-    <div class="mb-3 buttons">
-      <button class="btn btn-primary" @click="save">{{ $t('_common.save') }}</button>
-      <button class="btn btn-success mx-2" @click="apply" v-if="saved && !restarted">{{ $t('_common.apply') }}</button>
+      <!-- Save and Apply buttons -->
+      <div class="ap-savebar">
+        <div class="ap-savebar-note" data-state="good" v-if="restarted">
+          <i class="fas fa-check"></i> {{ $t('config.restart_note') }}
+        </div>
+        <div class="ap-savebar-note" data-state="good" v-else-if="saved">
+          <i class="fas fa-check"></i> {{ $t('config.apply_note') }}
+        </div>
+        <div class="ap-savebar-note" v-else>{{ $t('config.save_note') }}</div>
+        <button class="btn btn-primary" @click="save">{{ $t('_common.save') }}</button>
+        <button class="btn btn-success" @click="apply" v-if="saved && !restarted">{{ $t('_common.apply') }}</button>
+      </div>
+      </div>
     </div>
   </div>
 </body>
@@ -412,6 +403,11 @@
     methods: {
       forceUpdate() {
         this.$forceUpdate()
+      },
+      selectTab(id) {
+        this.currentTab = id;
+        // Keep the address in step, so a reload or a shared link opens the same section
+        history.replaceState(null, '', '#' + id);
       },
       serialize() {
         // Validate fallback mode
