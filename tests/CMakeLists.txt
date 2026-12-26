@@ -496,6 +496,15 @@ if(SUNSHINE_TEST_ENABLE_COMPONENT)
         LINK_LIBRARIES GTest::gtest Threads::Threads nlohmann_json::nlohmann_json Boost::property_tree OpenSSL::Crypto
     )
     set_tests_properties(test_component_nvhttp_bitrate_policy PROPERTIES TIMEOUT 30)
+    sunshine_add_test_target(
+        NAME test_component_nvhttp_launch_permission_policy
+        CATEGORY component
+        TEST_SOURCES
+            "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/unit/test_nvhttp_launch_permission_policy.cpp"
+        LINK_LIBRARIES GTest::gtest nlohmann_json::nlohmann_json OpenSSL::Crypto
+    )
+    set_tests_properties(test_component_nvhttp_launch_permission_policy PROPERTIES TIMEOUT 30)
 endif()
 
 sunshine_add_test_target(

@@ -116,6 +116,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/power_action_http.h"
         "${CMAKE_SOURCE_DIR}/src/power_action_native.cpp"
         "${CMAKE_SOURCE_DIR}/src/nvhttp_bitrate_policy.h"
+        "${CMAKE_SOURCE_DIR}/src/nvhttp_launch_permission_policy.h"
         "${CMAKE_SOURCE_DIR}/src/httpcommon.cpp"
         "${CMAKE_SOURCE_DIR}/src/http_policy.cpp"
         "${CMAKE_SOURCE_DIR}/src/httpcommon.h"

@@ -66,6 +66,7 @@
 #include "power_action.h"
 #include "power_action_http.h"
 #include "nvhttp_bitrate_policy.h"
+#include "nvhttp_launch_permission_policy.h"
 #include "nvhttp_dispatch.h"
 #include "remote_session.h"
 #include "remote_display_topology.h"
@@ -5348,11 +5349,11 @@ launch_session->exact_target_hold.reset();
       // BOOST_LOG(verbose) << "QS: " << request->query_string;
 
       // If we have already launched an app, we should allow clients with view permission to join the input only or current app's session.
-      if (
-        current_appid > 0 && (appuuid_str != TERMINATE_APP_UUID || appid != proc::terminate_app_id) && (is_input_only || appid == current_appid || (!appuuid_str.empty() && appuuid_str == current_app_uuid))
-      ) {
-        required_perm = PERM::_allow_view;
-      }
+      // Ending the running app is not joining it: that keeps requiring the launch permission, however the request names "terminate".
+      required_perm = launch_permission_policy::required_permission(
+        {appid, appuuid_str, is_input_only},
+        {current_appid, current_app_uuid, proc::terminate_app_id, TERMINATE_APP_UUID}
+      );
 
       if (!has_client_perm(verified_client, required_perm)) {
         const auto perm_label = required_perm == PERM::launch ? "Launch applications"sv : "View stream"sv;
