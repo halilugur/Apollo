@@ -188,6 +188,7 @@ namespace platf::dxgi {
       return capture_e::timeout;
     }
 
+    const auto host_processing_timestamp = std::chrono::steady_clock::now();
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
     if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
       // Translate QueryPerformanceCounter() value to steady_clock time point
@@ -310,6 +311,7 @@ namespace platf::dxgi {
 
     if (img) {
       img->frame_timestamp = frame_timestamp;
+      img->host_processing_timestamp = host_processing_timestamp;
     }
 
     return capture_e::ok;
@@ -373,8 +375,12 @@ namespace platf::dxgi {
     return {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM};
   }
 
-  int display_ddup_ram_t::init(const ::video::config_t &config, const std::string &display_name) {
-    if (display_base_t::init(config, display_name) || dup.init(this, config)) {
+  int display_ddup_ram_t::init(
+    const ::video::config_t &config,
+    const std::string &display_name,
+    const std::optional<LUID> &required_adapter_luid
+  ) {
+    if (display_base_t::init(config, display_name, false, required_adapter_luid) || dup.init(this, config)) {
       return -1;
     }
 

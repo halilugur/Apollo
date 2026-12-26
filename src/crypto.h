@@ -6,14 +6,17 @@
 
 // standard includes
 #include <array>
+#include <cstdint>
+#include <optional>
+#include <unordered_map>
 
 // lib includes
 #include <list>
+#include <nlohmann/json.hpp>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <openssl/x509.h>
-#include <nlohmann/json.hpp>
 
 // local includes
 #include "utility.h"
@@ -42,44 +45,44 @@ namespace crypto {
   /**
    * @brief The permissions of a client.
    */
-  enum class PERM: uint32_t {
-    _reserved        = 1,
+  enum class PERM : uint32_t {
+    _reserved = 1,
 
-    _input           = _reserved << 8,   // Input permission group
-    input_controller = _input << 0,      // Allow controller input
-    input_touch      = _input << 1,      // Allow touch input
-    input_pen        = _input << 2,      // Allow pen input
-    input_mouse      = _input << 3,      // Allow mouse input
-    input_kbd        = _input << 4,      // Allow keyboard input
-    _all_inputs      = input_controller | input_touch | input_pen | input_mouse | input_kbd,
+    _input = _reserved << 8,  // Input permission group
+    input_controller = _input << 0,  // Allow controller input
+    input_touch = _input << 1,  // Allow touch input
+    input_pen = _input << 2,  // Allow pen input
+    input_mouse = _input << 3,  // Allow mouse input
+    input_kbd = _input << 4,  // Allow keyboard input
+    _all_inputs = input_controller | input_touch | input_pen | input_mouse | input_kbd,
 
-    _operation       = _input << 8,      // Operation permission group
-    clipboard_set    = _operation << 0,  // Allow set clipboard from client
-    clipboard_read   = _operation << 1,  // Allow read clipboard from host
-    file_upload      = _operation << 2,  // Allow upload files to host
-    file_dwnload     = _operation << 3,  // Allow download files from host
-    server_cmd       = _operation << 4,  // Allow execute server cmd
-    _all_opeiations  = clipboard_set | clipboard_read | file_upload | file_dwnload | server_cmd,
+    _operation = _input << 8,  // Operation permission group
+    clipboard_set = _operation << 0,  // Allow set clipboard from client
+    clipboard_read = _operation << 1,  // Allow read clipboard from host
+    file_upload = _operation << 2,  // Allow upload files to host
+    file_dwnload = _operation << 3,  // Allow download files from host
+    server_cmd = _operation << 4,  // Allow execute server cmd
+    _all_opeiations = clipboard_set | clipboard_read | file_upload | file_dwnload | server_cmd,
 
-    _action          = _operation << 8,  // Action permission group
-    list             = _action << 0,     // Allow list apps
-    view             = _action << 1,     // Allow view streams
-    launch           = _action << 2,     // Allow launch apps
-    _allow_view      = view | launch,    // If no view permission is granted, disconnect the device upon permission update
-    _all_actions     = list | view | launch,
+    _action = _operation << 8,  // Action permission group
+    list = _action << 0,  // Allow list apps
+    view = _action << 1,  // Allow view streams
+    launch = _action << 2,  // Allow launch apps
+    _allow_view = view | launch,  // If no view permission is granted, disconnect the device upon permission update
+    _all_actions = list | view | launch,
 
-    _default         = view | list,      // Default permissions for new clients
-    _no              = 0,                // No permissions are granted
-    _all             = _all_inputs | _all_opeiations | _all_actions, // All current permissions
+    _default = view | list,  // Default permissions for new clients
+    _no = 0,  // No permissions are granted
+    _all = _all_inputs | _all_opeiations | _all_actions,  // All current permissions
   };
 
   inline constexpr PERM
-  operator&(PERM x, PERM y) {
+    operator&(PERM x, PERM y) {
     return static_cast<PERM>(static_cast<uint32_t>(x) & static_cast<uint32_t>(y));
   }
 
   inline constexpr bool
-  operator!(PERM p) {
+    operator!(PERM p) {
     return static_cast<uint32_t>(p) == 0;
   }
 
@@ -88,7 +91,7 @@ namespace crypto {
     bool elevated;
 
     // Serialize method using nlohmann::json
-    static inline nlohmann::json serialize(const command_entry_t& entry) {
+    static inline nlohmann::json serialize(const command_entry_t &entry) {
       nlohmann::json node;
       node["cmd"] = entry.cmd;
       node["elevated"] = entry.elevated;
@@ -101,12 +104,23 @@ namespace crypto {
     std::string uuid;
     std::string cert;
     std::string display_mode;
+    std::string hdr_profile;
+    std::string output_name_override;
+    std::string virtual_display_mode_override;
+    std::string virtual_display_layout_override;
     std::list<command_entry_t> do_cmds;
     std::list<command_entry_t> undo_cmds;
     PERM perm;
     bool enable_legacy_ordering;
     bool allow_client_commands;
     bool always_use_virtual_display;
+    bool requested_resolution_only = false;
+    // Per-client opt-in to serve HDR requests as 10-bit SDR.
+    bool prefer_10bit_sdr = false;
+    bool enabled = true; // Independent access toggle; never erases Apollo permissions.
+    bool allow_sleep = false; // Separate administrator opt-in, never inferred from PERM.
+    std::optional<std::int64_t> last_seen;
+    std::unordered_map<std::string, std::string> config_overrides;
   };
 
   using p_named_cert_t = std::shared_ptr<named_cert_t>;
@@ -123,12 +137,15 @@ namespace crypto {
   pkey_t pkey(const std::string_view &k);
   std::string pem(x509_t &x509);
   std::string pem(pkey_t &pkey);
+  std::string subject_name(const X509 *x509);
 
   std::vector<uint8_t> sign256(const pkey_t &pkey, const std::string_view &data);
   bool verify256(const x509_t &x509, const std::string_view &data, const std::string_view &signature);
 
   creds_t gen_creds(const std::string_view &cn, std::uint32_t key_bits);
 
+  // The returned binary view borrows storage from the certificate.
+  std::string_view signature(const X509 *x);
   std::string_view signature(const x509_t &x);
 
   std::string rand(std::size_t bytes);
@@ -138,11 +155,11 @@ namespace crypto {
   public:
     KITTY_DECL_CONSTR(cert_chain_t)
 
-    void add(p_named_cert_t& named_cert_p);
+    void add(p_named_cert_t &named_cert_p);
 
     void clear();
 
-    const char *verify(x509_t::element_type *cert, p_named_cert_t& named_cert_out);
+    const char *verify(x509_t::element_type *cert, p_named_cert_t &named_cert_out);
 
   private:
     std::vector<std::pair<p_named_cert_t, x509_store_t>> _certs;

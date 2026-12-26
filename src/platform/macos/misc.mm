@@ -19,21 +19,26 @@
 #include <mach-o/dyld.h>
 #include <net/if_dl.h>
 #include <pwd.h>
+#include <sys/qos.h>
 
 // lib includes
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/host_name.hpp>
-#include <boost/process/v1.hpp>
+#include <boost/asio/system_executor.hpp>
+#include <boost/program_options/parsers.hpp>
 
 // local includes
 #include "misc.h"
+#include "src/platform/common_services.h"
+#include "src/boost_process_shim.h"
 #include "src/entry_handler.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
 
 using namespace std::literals;
 namespace fs = std::filesystem;
-namespace bp = boost::process;
+namespace bp = boost_process_shim;
+namespace v2 = boost::process::v2;
 
 namespace platf {
 
@@ -91,7 +96,7 @@ namespace platf {
       homedir = getpwuid(geteuid())->pw_dir;
     }
 
-    return fs::path {homedir} / ".config/sunshine"sv;
+    return services::home_config_root(std::optional<fs::path> {fs::path {homedir}}, fs::path {homedir});
   }
 
   using ifaddr_t = util::safe_ptr<ifaddrs, freeifaddrs>;
@@ -176,24 +181,75 @@ namespace platf {
   }
 
   bp::child run_command(bool elevated, bool interactive, const std::string &cmd, boost::filesystem::path &working_dir, const bp::environment &env, FILE *file, std::error_code &ec, bp::group *group) {
-    // clang-format off
-    if (!group) {
-      if (!file) {
-        return bp::child(cmd, env, bp::start_dir(working_dir), bp::std_in < bp::null, bp::std_out > bp::null, bp::std_err > bp::null, bp::limit_handles, ec);
-      }
-      else {
-        return bp::child(cmd, env, bp::start_dir(working_dir), bp::std_in < bp::null, bp::std_out > file, bp::std_err > file, bp::limit_handles, ec);
-      }
+    (void) elevated;
+    (void) interactive;
+    ec.clear();
+
+    std::vector<std::string> parts;
+    try {
+      parts = boost::program_options::split_unix(cmd);
+    } catch (...) {
     }
-    else {
-      if (!file) {
-        return bp::child(cmd, env, bp::start_dir(working_dir), bp::std_in < bp::null, bp::std_out > bp::null, bp::std_err > bp::null, bp::limit_handles, ec, *group);
-      }
-      else {
-        return bp::child(cmd, env, bp::start_dir(working_dir), bp::std_in < bp::null, bp::std_out > file, bp::std_err > file, bp::limit_handles, ec, *group);
-      }
+
+    if (parts.empty()) {
+      ec = std::make_error_code(std::errc::invalid_argument);
+      return bp::child();
     }
-    // clang-format on
+
+    auto exe_path = v2::filesystem::path(parts.front());
+    // Only PATH-search when there's no directory component (e.g., "foo" not "./foo" or "../foo")
+    if (!exe_path.is_absolute() && exe_path.parent_path().empty()) {
+      exe_path = v2::environment::find_executable(exe_path);
+    }
+
+    if (exe_path.empty()) {
+      ec = std::make_error_code(std::errc::no_such_file_or_directory);
+      return bp::child();
+    }
+
+    std::vector<std::string> args;
+    if (parts.size() > 1) {
+      args.assign(parts.begin() + 1, parts.end());
+    }
+
+    v2::process_stdio stdio {};
+    stdio.in = nullptr;
+    if (file) {
+      stdio.out = file;
+      stdio.err = file;
+    } else {
+      stdio.out = nullptr;
+      stdio.err = nullptr;
+    }
+
+    auto env_init = env.to_process_environment();
+    boost::asio::system_executor exec;
+
+    try {
+      if (group) {
+        if (!working_dir.empty()) {
+          auto start = v2::process_start_dir(v2::filesystem::path(working_dir.string()));
+          auto proc = v2::process(exec, exe_path, args, start, stdio, env_init, bp::detail::posix_group_initer {group});
+          return bp::child(std::move(proc));
+        }
+        auto proc = v2::process(exec, exe_path, args, stdio, env_init, bp::detail::posix_group_initer {group});
+        return bp::child(std::move(proc));
+      }
+
+      if (!working_dir.empty()) {
+        auto start = v2::process_start_dir(v2::filesystem::path(working_dir.string()));
+        auto proc = v2::process(exec, exe_path, args, start, stdio, env_init);
+        return bp::child(std::move(proc));
+      }
+      auto proc = v2::process(exec, exe_path, args, stdio, env_init);
+      return bp::child(std::move(proc));
+    } catch (const std::system_error &e) {
+      ec = e.code();
+      return bp::child();
+    } catch (...) {
+      ec = std::make_error_code(std::errc::invalid_argument);
+      return bp::child();
+    }
   }
 
   /**
@@ -204,7 +260,7 @@ namespace platf {
     boost::filesystem::path working_dir;
     std::string cmd = R"(open ")" + url + R"(")";
 
-    boost::process::v1::environment _env = boost::this_process::environment();
+    bp::environment _env = bp::this_process::env();
     std::error_code ec;
     auto child = run_command(false, false, cmd, working_dir, _env, nullptr, ec, nullptr);
     if (ec) {
@@ -216,6 +272,35 @@ namespace platf {
   }
 
   void adjust_thread_priority(thread_priority_e priority) {
+    qos_class_t mac_priority;
+
+    switch (priority) {
+      case thread_priority_e::low:
+        mac_priority = QOS_CLASS_UTILITY;
+        break;
+      case thread_priority_e::normal:
+        mac_priority = QOS_CLASS_DEFAULT;
+        break;
+      case thread_priority_e::high:
+        mac_priority = QOS_CLASS_USER_INITIATED;
+        break;
+      case thread_priority_e::critical:
+        mac_priority = QOS_CLASS_USER_INTERACTIVE;
+        break;
+      default:
+        BOOST_LOG(error) << "Unknown thread priority: "sv << (int) priority;
+        return;
+    }
+
+    // https://github.com/apple/darwin-libpthread/blob/main/include/sys/qos.h
+    pthread_set_qos_class_self_np(mac_priority, 0);
+  }
+
+  void set_thread_name(const std::string &name) {
+    pthread_setname_np(name.c_str());
+  }
+
+  void enable_mouse_keys() {
     // Unimplemented
   }
 
@@ -255,11 +340,11 @@ namespace platf {
   }
 
   int set_env(const std::string &name, const std::string &value) {
-    return setenv(name.c_str(), value.c_str(), 1);
+    return services::process_environment().set(name, value);
   }
 
   int unset_env(const std::string &name) {
-    return unsetenv(name.c_str());
+    return services::process_environment().unset(name);
   }
 
   bool request_process_group_exit(std::uintptr_t native_handle) {
@@ -513,12 +598,15 @@ namespace platf {
   }
 
   std::string get_host_name() {
-    try {
-      return boost::asio::ip::host_name();
-    } catch (boost::system::system_error &err) {
-      BOOST_LOG(error) << "Failed to get hostname: "sv << err.what();
-      return "Sunshine"s;
-    }
+    services::function_host_name_provider_t provider {[]() -> std::optional<std::string> {
+      try {
+        return boost::asio::ip::host_name();
+      } catch (boost::system::system_error &err) {
+        BOOST_LOG(error) << "Failed to get hostname: "sv << err.what();
+        return std::nullopt;
+      }
+    }};
+    return services::host_name_or(provider);
   }
 
   class macos_high_precision_timer: public high_precision_timer {
@@ -537,15 +625,19 @@ namespace platf {
   }
 
   std::string
-  get_clipboard() {
+    get_clipboard() {
     // Placeholder
     return "";
   }
 
   bool
-  set_clipboard(const std::string& content) {
+    set_clipboard(const std::string &content) {
     // Placeholder
     return false;
+  }
+
+  std::string resolve_render_device() {
+    return {};
   }
 }  // namespace platf
 

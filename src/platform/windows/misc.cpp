@@ -3,28 +3,33 @@
  * @brief Miscellaneous definitions for Windows.
  */
 // standard includes
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <csignal>
 #include <filesystem>
 #include <iomanip>
 #include <iterator>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
-
-#ifndef BOOST_PROCESS_VERSION
- #define BOOST_PROCESS_VERSION 1
-#endif
+#include <string>
+#include <vector>
 
 // lib includes
 #include <boost/algorithm/string.hpp>
 #include <boost/asio/ip/address.hpp>
-#include <boost/process/v1/child.hpp>
-#include <boost/process/v1/group.hpp>
-#include <boost/process/v1/environment.hpp>
 #include <boost/program_options/parsers.hpp>
 
 // prevent clang format from "optimizing" the header include order
 // clang-format off
 #include <dwmapi.h>
+#include <dxgi1_6.h>
 #include <iphlpapi.h>
 #include <iterator>
 #include <timeapi.h>
@@ -32,10 +37,12 @@
 #include <WinSock2.h>
 #include <Windows.h>
 #include <WinUser.h>
+#include <setupapi.h>
 #include <wlanapi.h>
 #include <WS2tcpip.h>
 #include <WtsApi32.h>
 #include <sddl.h>
+#include <wrl/client.h>
 // clang-format on
 
 // Boost overrides NTDDI_VERSION, so we re-override it here
@@ -43,15 +50,25 @@
 #define NTDDI_VERSION NTDDI_WIN10
 #include <Shlwapi.h>
 
+// lib includes
+#include <libvirtualgamepad/client.h>
+
 // local includes
 #include "misc.h"
-#include "utils.h"
+#include "src/screen_saver_state.h"
+#include "src/platform/common_services.h"
 #include "nvprefs/nvprefs_interface.h"
+#include "src/boost_process_shim.h"
+#include "src/config.h"
+#include "src/display_helper_integration.h"
 #include "src/entry_handler.h"
 #include "src/globals.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/process.h"
 #include "src/utility.h"
+#include "udp_send_retry.h"
+#include "utf_utils.h"
 
 // UDP_SEND_MSG_SIZE was added in the Windows 10 20H1 SDK
 #ifndef UDP_SEND_MSG_SIZE
@@ -72,43 +89,146 @@
 #include <winternl.h>
 extern "C" {
   NTSTATUS NTAPI NtSetTimerResolution(ULONG DesiredResolution, BOOLEAN SetResolution, PULONG CurrentResolution);
+  NTSTATUS NTAPI RtlGetVersion(PRTL_OSVERSIONINFOW lpVersionInformation);
 }
 
 namespace {
 
-  std::atomic<bool> used_nt_set_timer_resolution = false;
+  struct screen_saver_context_t {
+    std::mutex mutex;
+    platf::screen_saver_state_t state;
+  };
+  const auto screen_saver_context = std::make_shared<screen_saver_context_t>();
 
-  bool nt_set_timer_resolution_max() {
-    ULONG minimum, maximum, current;
-    if (!NT_SUCCESS(NtQueryTimerResolution(&minimum, &maximum, &current)) ||
-        !NT_SUCCESS(NtSetTimerResolution(maximum, TRUE, &current))) {
+  using namespace std::literals;
+
+  // Scheduling setup is process-wide. Keep it until the final streaming
+  // owner leaves, and retain failed cleanup obligations for a later stop/cycle.
+  std::mutex streaming_scheduling_mutex;
+  std::size_t streaming_scheduling_users = 0;
+  std::optional<ULONG> owned_nt_timer_resolution;
+  bool owned_time_period = false;
+  std::optional<DWORD> previous_priority_class;
+
+  bool nt_set_timer_resolution_max(ULONG &requested_resolution) {
+    ULONG maximum;
+    ULONG minimum;
+    if (ULONG current; !NT_SUCCESS(NtQueryTimerResolution(&minimum, &maximum, &current)) ||
+                       !NT_SUCCESS(NtSetTimerResolution(maximum, TRUE, &current))) {
       return false;
     }
+    requested_resolution = maximum;
     return true;
   }
 
-  bool nt_set_timer_resolution_min() {
-    ULONG minimum, maximum, current;
-    if (!NT_SUCCESS(NtQueryTimerResolution(&minimum, &maximum, &current)) ||
-        !NT_SUCCESS(NtSetTimerResolution(minimum, TRUE, &current))) {
-      return false;
+  void acquire_streaming_scheduling() {
+    const auto lock = std::lock_guard(streaming_scheduling_mutex);
+    if (streaming_scheduling_users++ > 0) {
+      return;
     }
-    return true;
+
+    // Reuse an outstanding request if the preceding stream's release failed.
+    if (!owned_nt_timer_resolution && !owned_time_period) {
+      ULONG requested_resolution;
+      if (nt_set_timer_resolution_max(requested_resolution)) {
+        owned_nt_timer_resolution = requested_resolution;
+        BOOST_LOG(info) << "Stream scheduling acquired native timer resolution request "sv << requested_resolution << " (100-ns units)"sv;
+      } else {
+        BOOST_LOG(error) << "NtSetTimerResolution() failed, falling back to timeBeginPeriod()";
+        const auto result = timeBeginPeriod(1);
+        owned_time_period = result == TIMERR_NOERROR;
+        if (owned_time_period) {
+          BOOST_LOG(info) << "Stream scheduling acquired WinMM 1 ms timer period"sv;
+        } else {
+          BOOST_LOG(warning) << "Unable to begin timer period: "sv << result;
+        }
+      }
+    }
+
+    // Only change priority when we can restore the class that we replaced.
+    if (!previous_priority_class) {
+      const auto priority = GetPriorityClass(GetCurrentProcess());
+      if (!priority) {
+        const auto winerr = GetLastError();
+        BOOST_LOG(warning) << "Unable to get process priority class: "sv << winerr;
+      } else if (priority != HIGH_PRIORITY_CLASS) {
+        if (SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) {
+          previous_priority_class = priority;
+          BOOST_LOG(info) << "Stream scheduling raised process priority from "sv << priority << " to HIGH_PRIORITY_CLASS"sv;
+        } else {
+          const auto winerr = GetLastError();
+          BOOST_LOG(warning) << "Unable to raise process priority class: "sv << winerr;
+        }
+      } else {
+        BOOST_LOG(info) << "Stream scheduling kept the preexisting HIGH_PRIORITY_CLASS unchanged"sv;
+      }
+    }
+  }
+
+  void release_streaming_scheduling() {
+    const auto lock = std::lock_guard(streaming_scheduling_mutex);
+    if (streaming_scheduling_users > 0 && --streaming_scheduling_users > 0) {
+      return;
+    }
+
+    // Preserve a later external priority change. On failure, keep the original
+    // snapshot so another stop or streaming cycle can retry restoration.
+    if (previous_priority_class) {
+      const auto priority = GetPriorityClass(GetCurrentProcess());
+      if (!priority) {
+        const auto winerr = GetLastError();
+        BOOST_LOG(warning) << "Unable to get process priority class for restoration: "sv << winerr;
+      } else if (priority != HIGH_PRIORITY_CLASS) {
+        previous_priority_class.reset();
+        BOOST_LOG(info) << "Stream scheduling preserved externally changed process priority class "sv << priority;
+      } else if (SetPriorityClass(GetCurrentProcess(), *previous_priority_class)) {
+        const auto restored_priority = *previous_priority_class;
+        previous_priority_class.reset();
+        BOOST_LOG(info) << "Stream scheduling restored process priority class "sv << restored_priority;
+      } else {
+        const auto winerr = GetLastError();
+        BOOST_LOG(warning) << "Unable to restore process priority class: "sv << winerr;
+      }
+    }
+
+    // Release the exact request we acquired, never request a new resolution on
+    // teardown or end a WinMM period that did not successfully begin.
+    if (owned_nt_timer_resolution) {
+      ULONG current;
+      const auto released_resolution = *owned_nt_timer_resolution;
+      const auto status = NtSetTimerResolution(*owned_nt_timer_resolution, FALSE, &current);
+      if (NT_SUCCESS(status)) {
+        owned_nt_timer_resolution.reset();
+        BOOST_LOG(info) << "Stream scheduling released native timer resolution request "sv << released_resolution;
+      } else {
+        BOOST_LOG(error) << "Unable to release native timer resolution: "sv << status;
+      }
+    }
+    if (owned_time_period) {
+      const auto result = timeEndPeriod(1);
+      if (result == TIMERR_NOERROR) {
+        owned_time_period = false;
+        BOOST_LOG(info) << "Stream scheduling released WinMM 1 ms timer period"sv;
+      } else {
+        BOOST_LOG(warning) << "Unable to end timer period: "sv << result;
+      }
+    }
   }
 
 }  // namespace
 
-namespace bp = boost::process;
+namespace bp = boost_process_shim;
 
-static std::string ensureCrLf(const std::string& utf8Str);
+static std::string ensureCrLf(const std::string &utf8Str);
 static std::wstring getClipboardData();
-static int setClipboardData(const std::wstring& utf16Str);
+static int setClipboardData(const std::wstring &utf16Str);
 
 using namespace std::literals;
 
 namespace platf {
   using adapteraddrs_t = util::c_ptr<IP_ADAPTER_ADDRESSES>;
 
+  std::mutex mouse_keys_mutex;
   bool enabled_mouse_keys = false;
   MOUSEKEYS previous_mouse_keys_state;
 
@@ -125,6 +245,89 @@ namespace platf {
   decltype(WlanFreeMemory) *fn_WlanFreeMemory = nullptr;
   decltype(WlanEnumInterfaces) *fn_WlanEnumInterfaces = nullptr;
   decltype(WlanSetInterface) *fn_WlanSetInterface = nullptr;
+
+  namespace {
+    bool update_screen_saver_state(UINT action, UINT value, PVOID state, DWORD &winerr) {
+      BOOL success = FALSE;
+      auto invoke = [&]() {
+        SetLastError(ERROR_SUCCESS);
+        success = SystemParametersInfoW(action, value, state, 0);
+        winerr = success ? ERROR_SUCCESS : GetLastError();
+      };
+
+      if (!is_running_as_system()) {
+        invoke();
+        return success != FALSE;
+      }
+
+      HANDLE user_token = retrieve_users_token(false);
+      if (!user_token) {
+        winerr = GetLastError();
+        return false;
+      }
+      auto close_token = util::fail_guard([user_token]() {
+        CloseHandle(user_token);
+      });
+
+      const auto impersonation_error = impersonate_current_user(user_token, invoke);
+      if (impersonation_error) {
+        winerr = static_cast<DWORD>(impersonation_error.value());
+        return false;
+      }
+
+      return success != FALSE;
+    }
+  }  // namespace
+
+  void cache_screen_saver_state() {
+    const auto context = screen_saver_context;
+    auto lock = std::lock_guard(context->mutex);
+    context->state.begin([]() -> std::optional<bool> {
+      BOOL active = FALSE;
+      DWORD winerr = ERROR_SUCCESS;
+      if (!update_screen_saver_state(SPI_GETSCREENSAVEACTIVE, 0, &active, winerr)) {
+        BOOST_LOG(warning) << "Unable to cache the screen saver state before app launch: " << winerr;
+        return std::nullopt;
+      }
+      BOOST_LOG(debug) << "Cached screen saver state before app launch: " << (active ? "enabled" : "disabled");
+      return active != FALSE;
+    });
+  }
+
+  static bool apply_screen_saver_state(bool previous_state) {
+    DWORD winerr = ERROR_SUCCESS;
+    if (!update_screen_saver_state(SPI_SETSCREENSAVEACTIVE, previous_state ? TRUE : FALSE, nullptr, winerr)) {
+      BOOST_LOG(warning) << "Unable to restore the screen saver state after app/session teardown: " << winerr;
+      return false;
+    }
+    BOOST_LOG(info) << "Restored screen saver state after app/session teardown: " << (previous_state ? "enabled" : "disabled");
+    return true;
+  }
+
+  std::function<void()> deferred_screen_saver_restore() {
+    const auto context = screen_saver_context;
+    auto lock = std::lock_guard(context->mutex);
+    const auto token = context->state.defer();
+    auto release_on_failure = util::fail_guard([&] {
+      context->state.finish(token, apply_screen_saver_state);
+    });
+    std::function<void()> completion = [weak_context = std::weak_ptr {context}, token] {
+      // Pause commands may outlive normal host teardown. Do not dereference
+      // destroyed globals; an in-flight completion retains its own context.
+      if (const auto retained_context = weak_context.lock()) {
+        auto state_lock = std::lock_guard(retained_context->mutex);
+        retained_context->state.finish(token, apply_screen_saver_state);
+      }
+    };
+    release_on_failure.disable();
+    return completion;
+  }
+
+  void restore_screen_saver_state() {
+    const auto context = screen_saver_context;
+    auto lock = std::lock_guard(context->mutex);
+    context->state.restore(apply_screen_saver_state);
+  }
 
   std::filesystem::path appdata() {
     WCHAR sunshine_path[MAX_PATH];
@@ -199,7 +402,7 @@ namespace platf {
     DWORD dwRetVal = 0;
     ULONG ulOutBufLen = sizeof(IP_ADAPTER_INFO);
 
-    pAdapterInfo = (IP_ADAPTER_INFO *)malloc(sizeof(IP_ADAPTER_INFO));
+    pAdapterInfo = (IP_ADAPTER_INFO *) malloc(sizeof(IP_ADAPTER_INFO));
     if (pAdapterInfo == nullptr) {
       BOOST_LOG(warning) << "Error allocating memory needed to call GetAdaptersInfo";
       return "";
@@ -208,7 +411,7 @@ namespace platf {
     // Make an initial call to GetAdaptersInfo to get the necessary size into the ulOutBufLen variable
     if (GetAdaptersInfo(pAdapterInfo, &ulOutBufLen) == ERROR_BUFFER_OVERFLOW) {
       free(pAdapterInfo);
-      pAdapterInfo = (IP_ADAPTER_INFO *)malloc(ulOutBufLen);
+      pAdapterInfo = (IP_ADAPTER_INFO *) malloc(ulOutBufLen);
       if (pAdapterInfo == nullptr) {
         BOOST_LOG(warning) << "Error allocating memory needed to call GetAdaptersInfo";
         return "";
@@ -228,7 +431,7 @@ namespace platf {
 
     // Iterate through the list of adapters
     while (pAdapter) {
-      IP_ADDR_STRING* pGateway = &pAdapter->GatewayList;
+      IP_ADDR_STRING *pGateway = &pAdapter->GatewayList;
       if (pGateway && pGateway->IpAddress.String[0] != '\0') {
         // This adapter has a default gateway, use its IP address
         local_ip = pAdapter->IpAddressList.IpAddress.String;
@@ -248,23 +451,224 @@ namespace platf {
     return local_ip;
   }
 
-  HDESK syncThreadDesktop() {
+  bool is_virtual_gamepad_driver_available() {
+    // Opening the control interface is the only honest test: the driver package
+    // can be staged while the source device is not started, and a stream would
+    // fail in exactly that case.
+    lvg::client probe;
+    if (probe.connect() != ERROR_SUCCESS) {
+      return false;
+    }
+    return probe.available_profiles() != 0;
+  }
+
+  bool is_vigem_installed(std::string *version_out) {
+    // Check for ViGEmBus.sys presence in System32\\drivers
+    WCHAR sys_dir[MAX_PATH] = {0};
+    UINT n = GetSystemDirectoryW(sys_dir, _countof(sys_dir));
+    if (n == 0 || n >= _countof(sys_dir)) {
+      return false;
+    }
+    std::filesystem::path driver_path = std::filesystem::path {sys_dir} / L"drivers" / L"ViGEmBus.sys";
+    if (!std::filesystem::exists(driver_path)) {
+      return false;
+    }
+    if (version_out) {
+      // Best-effort: report file size as a pseudo-version hint to avoid extra link deps
+      try {
+        auto sz = std::filesystem::file_size(driver_path);
+        *version_out = std::to_string(sz);
+      } catch (...) {
+        version_out->clear();
+      }
+    }
+    return true;
+  }
+
+  namespace {
+    constexpr wchar_t kVulkanImplicitLayersSubKey[] = L"SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers";
+    constexpr wchar_t kVulkanHdrLayerManifestName[] = L"VkLayer_sunshine_hdr.json";
+    constexpr wchar_t kVulkanHdrLayerX86ManifestName[] = L"VkLayer_sunshine_hdr_x86.json";
+
+    struct vulkan_hdr_layer_t {
+      REGSAM view;
+      const wchar_t *manifest_name;
+      const wchar_t *library_name;
+    };
+
+    constexpr vulkan_hdr_layer_t kVulkanHdrLayers[] = {
+      {KEY_WOW64_64KEY, kVulkanHdrLayerManifestName, L"VkLayer_sunshine_hdr.dll"},
+      {KEY_WOW64_32KEY, kVulkanHdrLayerX86ManifestName, L"VkLayer_sunshine_hdr_x86.dll"},
+    };
+
+    std::filesystem::path vulkan_hdr_layer_manifest_path(const vulkan_hdr_layer_t &layer) {
+      wchar_t module_path[MAX_PATH] = {};
+      const DWORD length = GetModuleFileNameW(nullptr, module_path, _countof(module_path));
+      if (length == 0 || length >= _countof(module_path)) {
+        return {};
+      }
+      return std::filesystem::path {module_path}.parent_path() / L"drivers" / L"sunshine" / L"vulkan-layer" / layer.manifest_name;
+    }
+
+    bool vulkan_hdr_layer_payload_exists(const vulkan_hdr_layer_t &layer) {
+      const auto manifest = vulkan_hdr_layer_manifest_path(layer);
+      std::error_code ec;
+      return !manifest.empty() && std::filesystem::is_regular_file(manifest, ec) &&
+             std::filesystem::is_regular_file(manifest.parent_path() / layer.library_name, ec);
+    }
+
+    // Match only our two manifest leaves, including registrations at old install
+    // paths. Other implicit layers share this key and must remain untouched.
+    bool value_name_is_our_manifest(const std::wstring &value_name) {
+      const auto leaf = std::filesystem::path {value_name}.filename().wstring();
+      return _wcsicmp(leaf.c_str(), kVulkanHdrLayerManifestName) == 0 ||
+             _wcsicmp(leaf.c_str(), kVulkanHdrLayerX86ManifestName) == 0;
+    }
+
+    bool unregister_vulkan_hdr_layer_view(REGSAM view) {
+      HKEY key = nullptr;
+      const LONG opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kVulkanImplicitLayersSubKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE | view, &key);
+      if (opened == ERROR_FILE_NOT_FOUND) {
+        return true;
+      }
+      if (opened != ERROR_SUCCESS) {
+        return false;
+      }
+      std::vector<std::wstring> to_delete;
+      bool ok = true;
+      for (DWORD index = 0;; ++index) {
+        wchar_t value_name[32768];
+        DWORD name_len = _countof(value_name);
+        const LONG r = RegEnumValueW(key, index, value_name, &name_len, nullptr, nullptr, nullptr, nullptr);
+        if (r == ERROR_NO_MORE_ITEMS) {
+          break;
+        }
+        if (r != ERROR_SUCCESS) {
+          ok = false;
+          break;
+        }
+        std::wstring name {value_name, name_len};
+        if (value_name_is_our_manifest(name)) {
+          to_delete.push_back(std::move(name));
+        }
+      }
+      for (const auto &name : to_delete) {
+        if (RegDeleteValueW(key, name.c_str()) != ERROR_SUCCESS) {
+          ok = false;
+        }
+      }
+      RegCloseKey(key);
+      return ok;
+    }
+
+    bool vulkan_hdr_layer_view_registered(const vulkan_hdr_layer_t &layer) {
+      if (!vulkan_hdr_layer_payload_exists(layer)) {
+        return false;
+      }
+      HKEY key = nullptr;
+      if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kVulkanImplicitLayersSubKey, 0, KEY_QUERY_VALUE | layer.view, &key) != ERROR_SUCCESS) {
+        return false;
+      }
+      DWORD type = 0;
+      DWORD value = 1;
+      DWORD size = sizeof(value);
+      const auto manifest = vulkan_hdr_layer_manifest_path(layer).wstring();
+      const LONG r = RegQueryValueExW(key, manifest.c_str(), nullptr, &type, reinterpret_cast<BYTE *>(&value), &size);
+      RegCloseKey(key);
+      return r == ERROR_SUCCESS && type == REG_DWORD && size == sizeof(value) && value == 0;
+    }
+
+    bool register_vulkan_hdr_layer() {
+      // Validate both architectures before removing a working old registration.
+      for (const auto &layer : kVulkanHdrLayers) {
+        if (!vulkan_hdr_layer_payload_exists(layer)) {
+          BOOST_LOG(warning) << "Vulkan HDR layer payload missing; cannot register: "sv << vulkan_hdr_layer_manifest_path(layer).string();
+          return false;
+        }
+      }
+      bool ok = true;
+      for (const auto &layer : kVulkanHdrLayers) {
+        if (!unregister_vulkan_hdr_layer_view(layer.view)) {
+          ok = false;
+          continue;
+        }
+        HKEY key = nullptr;
+        LONG r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kVulkanImplicitLayersSubKey, 0, nullptr, 0, KEY_SET_VALUE | layer.view, nullptr, &key, nullptr);
+        if (r == ERROR_SUCCESS) {
+          const auto manifest = vulkan_hdr_layer_manifest_path(layer).wstring();
+          const DWORD enabled_value = 0;  // Vulkan loader: DWORD 0 enables the layer.
+          r = RegSetValueExW(key, manifest.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE *>(&enabled_value), sizeof(enabled_value));
+          RegCloseKey(key);
+        }
+        if (r != ERROR_SUCCESS) {
+          BOOST_LOG(warning) << "Failed to register Vulkan HDR layer "sv << vulkan_hdr_layer_manifest_path(layer).string() << " [0x"sv << util::hex(r).to_string_view() << ']';
+          ok = false;
+        }
+      }
+      return ok;
+    }
+  }  // namespace
+
+  bool is_vulkan_hdr_layer_registered() {
+    return std::all_of(std::begin(kVulkanHdrLayers), std::end(kVulkanHdrLayers), vulkan_hdr_layer_view_registered);
+  }
+
+  bool set_vulkan_hdr_layer_enabled(bool enabled) {
+    if (enabled) {
+      return is_vulkan_hdr_layer_registered() || register_vulkan_hdr_layer();
+    }
+    // Partial installation is unhealthy, but can still contain one enabled
+    // architecture. Always remove both views when the preference is disabled.
+    const bool removed64 = unregister_vulkan_hdr_layer_view(KEY_WOW64_64KEY);
+    const bool removed32 = unregister_vulkan_hdr_layer_view(KEY_WOW64_32KEY);
+    return removed64 && removed32;
+  }
+
+  bool syncThreadDesktop() {
+    struct desktop_binding_t {
+      // GetThreadDesktop returns a borrowed handle; never close it. Keep the
+      // opened handle alive while this thread uses it, then switch away before
+      // releasing it (CloseDesktop rejects a handle still assigned to a thread).
+      HDESK initial {GetThreadDesktop(GetCurrentThreadId())};
+      HDESK owned {nullptr};
+
+      ~desktop_binding_t() {
+        if (owned && initial && SetThreadDesktop(initial)) {
+          CloseDesktop(owned);
+        }
+      }
+    };
+    thread_local desktop_binding_t binding;
+
     auto hDesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
     if (!hDesk) {
       auto err = GetLastError();
       BOOST_LOG(error) << "Failed to Open Input Desktop [0x"sv << util::hex(err).to_string_view() << ']';
-
-      return nullptr;
+      return false;
     }
 
     if (!SetThreadDesktop(hDesk)) {
       auto err = GetLastError();
       BOOST_LOG(error) << "Failed to sync desktop to thread [0x"sv << util::hex(err).to_string_view() << ']';
+      CloseDesktop(hDesk);
+      return false;
     }
 
-    CloseDesktop(hDesk);
+    // Selecting the already-current desktop may keep its existing handle.
+    // Release the redundant OpenInputDesktop handle instead of mistaking the
+    // successful no-op for a new thread-owned binding.
+    const auto assigned = GetThreadDesktop(GetCurrentThreadId());
+    if (assigned && assigned != hDesk) {
+      CloseDesktop(hDesk);
+      return true;
+    }
 
-    return hDesk;
+    const auto previous = binding.owned;
+    binding.owned = hDesk;
+    if (previous) {
+      CloseDesktop(previous);
+    }
+    return true;
   }
 
   void print_status(const std::string_view &prefix, HRESULT status) {
@@ -380,15 +784,15 @@ namespace platf {
     // Parse the environment block and populate env
     for (auto c = (PWCHAR) env_block; *c != UNICODE_NULL; c += wcslen(c) + 1) {
       // Environment variable entries end with a null-terminator, so std::wstring() will get an entire entry.
-      std::string env_tuple = to_utf8(std::wstring {c});
+      std::string env_tuple = utf_utils::to_utf8(std::wstring {c});
       std::string env_name = env_tuple.substr(0, env_tuple.find('='));
       std::string env_val = env_tuple.substr(env_tuple.find('=') + 1);
 
       // Perform a case-insensitive search to see if this variable name already exists
-      auto itr = std::find_if(env.cbegin(), env.cend(), [&](const auto &e) {
-        return boost::iequals(e.get_name(), env_name);
-      });
-      if (itr != env.cend()) {
+      if (auto itr = std::find_if(env.begin(), env.end(), [&](const auto &e) {
+            return boost::iequals(e.get_name(), env_name);
+          });
+          itr != env.end()) {
         // Use this existing name if it is already present to ensure we merge properly
         env_name = itr->get_name();
       }
@@ -439,39 +843,66 @@ namespace platf {
     return ret;
   }
 
+  bool has_active_console_session() {
+    const DWORD session_id = WTSGetActiveConsoleSessionId();
+    return session_id != 0xFFFFFFFF;
+  }
+
+  bool is_lock_screen_active() {
+    HDESK hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!hDesk) {
+      return false;
+    }
+
+    bool locked = false;
+    wchar_t name[256] {};
+    DWORD needed = 0;
+    if (GetUserObjectInformationW(hDesk, UOI_NAME, name, sizeof(name), &needed)) {
+      // Winlogon desktop indicates lock/login screen; intentionally do not treat
+      // other secure desktops (e.g. UAC prompts) as locked.
+      locked = (_wcsicmp(name, L"Winlogon") == 0);
+    }
+
+    CloseDesktop(hDesk);
+    return locked;
+  }
+
   // Note: This does NOT append a null terminator
   void append_string_to_environment_block(wchar_t *env_block, int &offset, const std::wstring &wstr) {
     std::memcpy(&env_block[offset], wstr.data(), wstr.length() * sizeof(wchar_t));
     offset += wstr.length();
   }
 
-  std::wstring create_environment_block(bp::environment &env) {
+  std::wstring create_environment_block(const bp::environment &env) {
     int size = 0;
     for (const auto &entry : env) {
       auto name = entry.get_name();
       auto value = entry.to_string();
-      size += from_utf8(name).length() + 1 /* L'=' */ + from_utf8(value).length() + 1 /* L'\0' */;
+      size += utf_utils::from_utf8(name).length() + 1 /* L'=' */ + utf_utils::from_utf8(value).length() + 1 /* L'\0' */;
     }
 
     size += 1 /* L'\0' */;
 
-    wchar_t env_block[size];
+    std::vector<wchar_t> env_block(size);
     int offset = 0;
     for (const auto &entry : env) {
       auto name = entry.get_name();
       auto value = entry.to_string();
 
       // Construct the NAME=VAL\0 string
-      append_string_to_environment_block(env_block, offset, from_utf8(name));
-      env_block[offset++] = L'=';
-      append_string_to_environment_block(env_block, offset, from_utf8(value));
-      env_block[offset++] = L'\0';
+      append_string_to_environment_block(env_block.data(), offset, utf_utils::from_utf8(name));
+      env_block[offset] = L'=';
+      offset++;
+      append_string_to_environment_block(env_block.data(), offset, utf_utils::from_utf8(value));
+      env_block[offset] = L'\0';
+      offset++;
     }
 
     // Append a final null terminator
-    env_block[offset++] = L'\0';
+    env_block[offset] = L'\0';
+    offset++;
 
-    return std::wstring(env_block, offset);
+    return std::wstring(env_block.data(), offset);
   }
 
   LPPROC_THREAD_ATTRIBUTE_LIST allocate_proc_thread_attr_list(DWORD attribute_count) {
@@ -505,31 +936,61 @@ namespace platf {
    * @return A `bp::child` object representing the new process, or an empty `bp::child` object if the launch failed.
    */
   bp::child create_boost_child_from_results(bool process_launched, const std::string &cmd, std::error_code &ec, PROCESS_INFORMATION &process_info) {
-    // Use RAII to ensure the process is closed when we're done with it, even if there was an error.
-    auto close_process_handles = util::fail_guard([process_launched, process_info]() {
-      if (process_launched) {
+    // Always close the thread handle - we don't need it for waiting
+    auto close_thread_handle = util::fail_guard([process_launched, &process_info]() {
+      if (process_launched && process_info.hThread) {
         CloseHandle(process_info.hThread);
+        process_info.hThread = nullptr;
+      }
+    });
+
+    // Only close the process handle on failure - on success, v2::process takes ownership
+    auto close_process_handle = util::fail_guard([process_launched, &process_info]() {
+      if (process_launched && process_info.hProcess) {
         CloseHandle(process_info.hProcess);
+        process_info.hProcess = nullptr;
       }
     });
 
     if (ec) {
-      // If there was an error, return an empty bp::child object
+      // If there was an error, return an empty bp::child object (fail_guard will close handles)
       return bp::child();
     }
 
     if (process_launched) {
-      // If the launch was successful, create a new bp::child object representing the new process
-      auto child = bp::child((bp::pid_t) process_info.dwProcessId);
-      BOOST_LOG(info) << cmd << " running with PID "sv << child.id();
-      return child;
+      BOOST_LOG(info) << cmd << " running with PID "sv << process_info.dwProcessId;
+
+      // SECURITY NOTE: We construct v2::process directly from the native process handle obtained
+      // from CreateProcessAsUserW, rather than using OpenProcess(pid). This is important because:
+      //
+      // 1. The handle was obtained during process creation with the user's token, so it has exactly
+      //    the access rights appropriate for that context - no more, no less.
+      //
+      // 2. Using OpenProcess(PROCESS_ALL_ACCESS, pid) from a SYSTEM context could potentially grant
+      //    broader access rights than intended, and is susceptible to PID race conditions where we
+      //    might open a different process if the original exited and PIDs were recycled.
+      //
+      // 3. This approach is also more reliable: OpenProcess() can fail if the process was created
+      //    under a different user context via CreateProcessAsUserW, causing wait() to malfunction.
+      //
+      // v2::process takes ownership of the handle, so we must disable our cleanup guard.
+      // The v2::process constructor is noexcept, so there's no risk of handle leakage.
+      close_process_handle.disable();
+
+      boost::process::v2::process proc(
+        boost::asio::system_executor(),
+        static_cast<boost::process::v2::pid_type>(process_info.dwProcessId),
+        process_info.hProcess
+      );
+      return bp::child(std::move(proc));
     } else {
       auto winerror = GetLastError();
       BOOST_LOG(error) << "Failed to launch process: "sv << winerror;
       ec = std::make_error_code(std::errc::invalid_argument);
-      // We must NOT attach the failed process here, since this case can potentially be induced by ACL
-      // manipulation (denying yourself execute permission) to cause an escalation of privilege.
-      // So to protect ourselves against that, we'll return an empty child process instead.
+      // SECURITY: We must NOT attach to any process here. If CreateProcess failed, an attacker
+      // could potentially manipulate ACLs to induce a failure, then race to create their own
+      // process with the same PID. Attaching by PID would then give us a handle to the attacker's
+      // process, potentially enabling privilege escalation. Return empty child instead.
       return bp::child();
     }
   }
@@ -619,11 +1080,6 @@ namespace platf {
     return startup_info;
   }
 
-  /**
-   * @brief This function overrides HKEY_CURRENT_USER and HKEY_CLASSES_ROOT using the provided token.
-   * @param token The primary token identifying the user to use, or `nullptr` to restore original keys.
-   * @return `true` if the override or restore operation was successful.
-   */
   bool override_per_user_predefined_keys(HANDLE token) {
     HKEY user_classes_root = nullptr;
     if (token) {
@@ -742,41 +1198,50 @@ namespace platf {
    * @return A command string suitable for use by CreateProcess().
    */
   std::wstring resolve_command_string(const std::string &raw_cmd, const std::wstring &working_dir, HANDLE token, DWORD &creation_flags) {
-    std::wstring raw_cmd_w = from_utf8(raw_cmd);
+    std::wstring raw_cmd_w = utf_utils::from_utf8(raw_cmd);
 
     // First, convert the given command into parts so we can get the executable/file/URL without parameters
     auto raw_cmd_parts = boost::program_options::split_winmain(raw_cmd_w);
     if (raw_cmd_parts.empty()) {
       // This is highly unexpected, but we'll just return the raw string and hope for the best.
       BOOST_LOG(warning) << "Failed to split command string: "sv << raw_cmd;
-      return from_utf8(raw_cmd);
+      return utf_utils::from_utf8(raw_cmd);
     }
 
     auto raw_target = raw_cmd_parts.at(0);
-    if (PathIsURLW(raw_target.c_str())) {
-      // If the target is a URL, handle it directly with rundll32.exe
-      std::wstring cmd = L"rundll32.exe url.dll,FileProtocolHandler " + raw_target;
-      return cmd;
-    }
-
-    // If the target is not a URL, assume it's a regular file path
-    auto extension = PathFindExtensionW(raw_target.c_str());
-    if (extension == nullptr || *extension == 0) {
-      // If the file has no extension, assume it's a command and allow CreateProcess()
-      // to try to find it via PATH
-      return from_utf8(raw_cmd);
-    }
-    else if (boost::iequals(extension, L".exe")) {
-      // If the file has an .exe extension, we will bypass the resolution here and
-      // directly pass the unmodified command string to CreateProcess(). The argument
-      // escaping rules are subtly different between CreateProcess() and ShellExecute(),
-      // and we want to preserve backwards compatibility with older configs.
-      return from_utf8(raw_cmd);
-    }
-
-    // For regular files, the class is found using the file extension (including the dot)
-    std::wstring lookup_string = extension;
+    std::wstring lookup_string;
     HRESULT res;
+
+    if (PathIsURLW(raw_target.c_str())) {
+      std::array<WCHAR, 128> scheme;
+
+      DWORD out_len = scheme.size();
+      res = UrlGetPartW(raw_target.c_str(), scheme.data(), &out_len, URL_PART_SCHEME, 0);
+      if (res != S_OK) {
+        BOOST_LOG(warning) << "Failed to extract URL scheme from URL: "sv << raw_target << " ["sv << util::hex(res).to_string_view() << ']';
+        return utf_utils::from_utf8(raw_cmd);
+      }
+
+      // If the target is a URL, the class is found using the URL scheme (prior to and not including the ':')
+      lookup_string = scheme.data();
+    } else {
+      // If the target is not a URL, assume it's a regular file path
+      auto extension = PathFindExtensionW(raw_target.c_str());
+      if (extension == nullptr || *extension == 0) {
+        // If the file has no extension, assume it's a command and allow CreateProcess()
+        // to try to find it via PATH
+        return utf_utils::from_utf8(raw_cmd);
+      } else if (boost::iequals(extension, L".exe")) {
+        // If the file has an .exe extension, we will bypass the resolution here and
+        // directly pass the unmodified command string to CreateProcess(). The argument
+        // escaping rules are subtly different between CreateProcess() and ShellExecute(),
+        // and we want to preserve backwards compatibility with older configs.
+        return utf_utils::from_utf8(raw_cmd);
+      }
+
+      // For regular files, the class is found using the file extension (including the dot)
+      lookup_string = extension;
+    }
 
     std::array<WCHAR, MAX_PATH> shell_command_string;
     bool needs_cmd_escaping = false;
@@ -788,7 +1253,7 @@ namespace platf {
 
       // Override HKEY_CLASSES_ROOT and HKEY_CURRENT_USER to ensure we query the correct class info
       if (!override_per_user_predefined_keys(token)) {
-        return from_utf8(raw_cmd);
+        return utf_utils::from_utf8(raw_cmd);
       }
 
       // Find the command string for the specified class
@@ -819,7 +1284,7 @@ namespace platf {
 
     if (res != S_OK) {
       BOOST_LOG(warning) << "Failed to query command string for raw command: "sv << raw_cmd << " ["sv << util::hex(res).to_string_view() << ']';
-      return from_utf8(raw_cmd);
+      return utf_utils::from_utf8(raw_cmd);
     }
 
     // Finally, construct the real command string that will be passed into CreateProcess().
@@ -938,6 +1403,77 @@ namespace platf {
   }
 
   /**
+   * @brief Launch a process with user impersonation (for use when running as SYSTEM).
+   */
+  bool launch_process_with_impersonation(bool elevated, const std::string &cmd, const std::wstring &start_dir, DWORD creation_flags, STARTUPINFOEXW &startup_info, PROCESS_INFORMATION &process_info, std::error_code &ec) {
+    // Duplicate the current user's token
+    HANDLE user_token = retrieve_users_token(elevated);
+    if (!user_token) {
+      // Fail the launch rather than risking launching with Sunshine's permissions unmodified.
+      ec = std::make_error_code(std::errc::permission_denied);
+      return false;
+    }
+
+    // Use RAII to ensure the shell token is closed when we're done with it
+    auto token_close = util::fail_guard([user_token]() {
+      CloseHandle(user_token);
+    });
+
+    // Create environment block with user-specific environment variables
+    bp::environment cloned_env = bp::this_process::env();
+    if (!merge_user_environment_block(cloned_env, user_token)) {
+      ec = std::make_error_code(std::errc::not_enough_memory);
+      return false;
+    }
+
+    // Open the process as the current user account, elevation is handled in the token itself.
+    BOOL ret = FALSE;
+    ec = impersonate_current_user(user_token, [&]() {
+      std::wstring env_block = create_environment_block(cloned_env);
+      std::wstring wcmd = resolve_command_string(cmd, start_dir, user_token, creation_flags);
+      // Allocate a writable buffer for the command string
+      std::vector<wchar_t> wcmd_buf(wcmd.begin(), wcmd.end());
+      wcmd_buf.push_back(L'\0');
+      ret = CreateProcessAsUserW(user_token, nullptr, wcmd_buf.data(), nullptr, nullptr, !!(startup_info.StartupInfo.dwFlags & STARTF_USESTDHANDLES), creation_flags, env_block.data(), start_dir.empty() ? nullptr : start_dir.c_str(), reinterpret_cast<LPSTARTUPINFOW>(&startup_info), &process_info);
+    });
+
+    if (!ret && !ec) {
+      BOOST_LOG(error) << "Failed to launch process: " << GetLastError();
+      ec = std::make_error_code(std::errc::invalid_argument);
+    }
+
+    return ret != FALSE;
+  }
+
+  /**
+   * @brief Launch a process without impersonation (for use when running as regular user).
+   */
+  bool launch_process_without_impersonation(const std::string &cmd, const std::wstring &start_dir, DWORD creation_flags, STARTUPINFOEXW &startup_info, PROCESS_INFORMATION &process_info, std::error_code &ec) {
+    // Open our current token to resolve environment variables
+    HANDLE process_token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &process_token)) {
+      ec = std::make_error_code(std::errc::permission_denied);
+      return false;
+    }
+    auto token_close = util::fail_guard([process_token]() {
+      CloseHandle(process_token);
+    });
+
+    std::wstring wcmd = resolve_command_string(cmd, start_dir, nullptr, creation_flags);
+    // Allocate a writable buffer for the command string
+    std::vector<wchar_t> wcmd_buf(wcmd.begin(), wcmd.end());
+    wcmd_buf.push_back(L'\0');
+    BOOL ret = CreateProcessW(nullptr, wcmd_buf.data(), nullptr, nullptr, !!(startup_info.StartupInfo.dwFlags & STARTF_USESTDHANDLES), creation_flags, nullptr, start_dir.empty() ? nullptr : start_dir.c_str(), reinterpret_cast<LPSTARTUPINFOW>(&startup_info), &process_info);
+
+    if (!ret) {
+      BOOST_LOG(error) << "Failed to launch process: " << GetLastError();
+      ec = std::make_error_code(std::errc::invalid_argument);
+    }
+
+    return ret != FALSE;
+  }
+
+  /**
    * @brief Run a command on the users profile.
    *
    * Launches a child process as the user, using the current user's environment and a specific working directory.
@@ -953,7 +1489,7 @@ namespace platf {
    * @return A `bp::child` object representing the new process, or an empty `bp::child` object if the launch fails.
    */
   bp::child run_command(bool elevated, bool interactive, const std::string &cmd, boost::filesystem::path &working_dir, const bp::environment &env, FILE *file, std::error_code &ec, bp::group *group) {
-    std::wstring start_dir = from_utf8(working_dir.string());
+    std::wstring start_dir = utf_utils::from_utf8(working_dir.string());
     HANDLE job = group ? group->native_handle() : nullptr;
     STARTUPINFOEXW startup_info = create_startup_info(file, job ? &job : nullptr, ec);
     PROCESS_INFORMATION process_info;
@@ -979,7 +1515,7 @@ namespace platf {
     creation_flags |= interactive ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW;
 
     // Find the PATH variable in our environment block using a case-insensitive search
-    auto sunshine_wenv = boost::this_process::wenvironment();
+    auto sunshine_wenv = bp::this_process::wenv();
     std::wstring path_var_name {L"PATH"};
     std::wstring old_path_val;
     auto itr = std::find_if(sunshine_wenv.cbegin(), sunshine_wenv.cend(), [&](const auto &e) {
@@ -1065,11 +1601,13 @@ namespace platf {
    * @param url The url to open.
    */
   void open_url(const std::string &url) {
-    boost::process::v1::environment _env = boost::this_process::environment();
+    bp::environment _env = bp::this_process::env();
     auto working_dir = boost::filesystem::path();
     std::error_code ec;
 
-    auto child = run_command(false, false, url, working_dir, _env, nullptr, ec, nullptr);
+    const std::string explorer_cmd = "explorer.exe \"" + url + "\"";
+
+    auto child = run_command(false, false, explorer_cmd, working_dir, _env, nullptr, ec, nullptr);
     if (ec) {
       BOOST_LOG(warning) << "Couldn't open url ["sv << url << "]: System: "sv << ec.message();
     } else {
@@ -1102,6 +1640,14 @@ namespace platf {
     if (!SetThreadPriority(GetCurrentThread(), win32_priority)) {
       auto winerr = GetLastError();
       BOOST_LOG(warning) << "Unable to set thread priority to "sv << win32_priority << ": "sv << winerr;
+    }
+  }
+
+  void set_thread_name(const std::string &name) {
+    std::wstring wname = utf_utils::from_utf8(name);
+    HRESULT hr = SetThreadDescription(GetCurrentThread(), wname.c_str());
+    if (FAILED(hr)) {
+      BOOST_LOG(error) << "SetThreadDescription failed: " << hr;
     }
   }
 
@@ -1138,17 +1684,10 @@ namespace platf {
     // Enable MMCSS scheduling for DWM
     DwmEnableMMCSS(true);
 
-    // Reduce timer period to 0.5ms
-    if (nt_set_timer_resolution_max()) {
-      used_nt_set_timer_resolution = true;
-    } else {
-      BOOST_LOG(error) << "NtSetTimerResolution() failed, falling back to timeBeginPeriod()";
-      timeBeginPeriod(1);
-      used_nt_set_timer_resolution = false;
-    }
+    acquire_streaming_scheduling();
 
-    // Promote ourselves to high priority class
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    // Start display helper watchdog to self-heal helper crashes during active stream
+    display_helper_integration::start_watchdog();
 
     // Modify NVIDIA control panel settings again, in case they have been changed externally since sunshine launch
     if (nvprefs_instance.load()) {
@@ -1190,6 +1729,17 @@ namespace platf {
         }
       }
     }
+    enable_mouse_keys();
+  }
+
+  void enable_mouse_keys() {
+    // Capture threads check every frame, including concurrent streams. Keep the
+    // original snapshot until restoration succeeds instead of saving our own
+    // temporary settings on the next check.
+    const auto lock = std::lock_guard(mouse_keys_mutex);
+    if (enabled_mouse_keys) {
+      return;
+    }
 
     // If there is no mouse connected, enable Mouse Keys to force the cursor to appear
     if (!GetSystemMetrics(SM_MOUSEPRESENT)) {
@@ -1220,18 +1770,16 @@ namespace platf {
   }
 
   void streaming_will_stop() {
-    // Demote ourselves back to normal priority class
-    SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
-
-    // End our 0.5ms timer request
-    if (used_nt_set_timer_resolution) {
-      used_nt_set_timer_resolution = false;
-      if (!nt_set_timer_resolution_min()) {
-        BOOST_LOG(error) << "nt_set_timer_resolution_min() failed even though nt_set_timer_resolution_max() succeeded";
-      }
+    // If the client disconnected without /cancel, Sunshine can leave the app running to allow /resume.
+    // In that "paused" state, we must keep feeding the display helper heartbeat to prevent it from
+    // autonomously reverting the virtual display configuration.
+    const bool is_paused = proc::proc.current_app_id() > 0;
+    if (!is_paused) {
+      display_helper_integration::stop_watchdog();
     } else {
-      timeEndPeriod(1);
+      BOOST_LOG(debug) << "Display helper: keeping watchdog alive while session is paused (awaiting /resume).";
     }
+    release_streaming_scheduling();
 
     // Disable MMCSS scheduling for DWM
     DwmEnableMMCSS(false);
@@ -1243,11 +1791,13 @@ namespace platf {
     }
 
     // Restore Mouse Keys back to the previous settings if we turned it on
+    const auto lock = std::lock_guard(mouse_keys_mutex);
     if (enabled_mouse_keys) {
-      enabled_mouse_keys = false;
       if (!SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &previous_mouse_keys_state, 0)) {
         auto winerr = GetLastError();
         BOOST_LOG(warning) << "Unable to restore original state of Mouse Keys: "sv << winerr;
+      } else {
+        enabled_mouse_keys = false;
       }
     }
   }
@@ -1287,11 +1837,11 @@ namespace platf {
   }
 
   int set_env(const std::string &name, const std::string &value) {
-    return _putenv_s(name.c_str(), value.c_str());
+    return services::process_environment().set(name, value);
   }
 
   int unset_env(const std::string &name) {
-    return _putenv_s(name.c_str(), "");
+    return services::process_environment().unset(name);
   }
 
   struct enum_wnd_context_t {
@@ -1403,9 +1953,94 @@ namespace platf {
     return saddr_v6;
   }
 
+  std::uint64_t routed_link_bps(const boost::asio::ip::address &source, const boost::asio::ip::address &target, routed_link_info_t *info) {
+    auto socket_address = [](const boost::asio::ip::address &address) {
+      SOCKADDR_INET result {};
+      if (address.is_v6() && !address.to_v6().is_v4_mapped()) {
+        result.Ipv6 = to_sockaddr(address.to_v6(), 0);
+      } else {
+        const auto ipv4 = address.is_v4() ? address.to_v4() :
+                                          boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, address.to_v6());
+        result.Ipv4 = to_sockaddr(ipv4, 0);
+      }
+      return result;
+    };
+    const auto destination = socket_address(target);
+    const auto local = socket_address(source);
+    if (local.si_family != destination.si_family) {
+      return 0;
+    }
+    MIB_IPFORWARD_ROW2 route {};
+    SOCKADDR_INET selected_source {};
+    if (GetBestRoute2(nullptr, 0, source.is_unspecified() ? nullptr : &local,
+                      &destination, 0, &route, &selected_source) != NO_ERROR) {
+      return 0;
+    }
+    MIB_IF_ROW2 interface_row {};
+    interface_row.InterfaceLuid = route.InterfaceLuid;
+    const auto entry_status = GetIfEntry2(&interface_row);
+    if (info) {
+      info->luid = route.InterfaceLuid.Value;
+      if (entry_status == NO_ERROR) {
+        info->alias = to_utf8(interface_row.Alias);
+        info->if_type = interface_row.Type;
+        info->transmit_bps = interface_row.TransmitLinkSpeed;
+      }
+    }
+    if (entry_status != NO_ERROR || interface_row.OperStatus != IfOperStatusUp ||
+        interface_row.TransmitLinkSpeed == std::numeric_limits<std::uint64_t>::max()) {
+      return 0;
+    }
+    // Tunnel and Wi-Fi link rates are not usable estimates of packet throughput.
+    return interface_row.Type == IF_TYPE_ETHERNET_CSMACD ? interface_row.TransmitLinkSpeed : 0;
+  }
+
+  namespace {
+    int send_udp_message(SOCKET socket, WSAMSG &msg, const std::function<bool()> &send_cancelled) {
+      const auto result = udp_send_retry::send(
+        [&]() {
+          DWORD bytes_sent;
+          return WSASendMsg(socket, &msg, 0, &bytes_sent, nullptr, nullptr) == SOCKET_ERROR ? WSAGetLastError() : 0;
+        },
+        [&](int error, std::chrono::steady_clock::duration remaining) {
+          const auto deadline = std::chrono::steady_clock::now() + remaining;
+          fd_set writable;
+          FD_ZERO(&writable);
+          FD_SET(socket, &writable);
+          const auto wait_us = std::max<std::int64_t>(1, std::min<std::int64_t>(1000,
+            std::chrono::duration_cast<std::chrono::microseconds>(remaining).count()));
+          timeval timeout {0, static_cast<long>(wait_us)};
+          const auto ready = select(0, nullptr, &writable, nullptr, &timeout);
+          if (ready == SOCKET_ERROR) {
+            return WSAGetLastError();
+          }
+          // ENOBUFS can leave the socket writable despite exhausted system/NIC
+          // resources. Only this error needs backoff after readiness;
+          // WSAEWOULDBLOCK retries as soon as the socket accepts another message.
+          if (ready > 0 && error == WSAENOBUFS) {
+            thread_local auto timer = create_high_precision_timer();
+            if (!timer || !*timer) {
+              return WSAENOBUFS;
+            }
+            const auto remaining_after_poll = deadline - std::chrono::steady_clock::now();
+            if (remaining_after_poll > std::chrono::steady_clock::duration::zero()) {
+              timer->sleep_for(std::min(std::chrono::nanoseconds {100'000},
+                std::chrono::duration_cast<std::chrono::nanoseconds>(remaining_after_poll)));
+            }
+          }
+          return 0;
+        },
+        [&]() { return send_cancelled && send_cancelled(); },
+        []() { return std::chrono::steady_clock::now(); }
+      );
+      return result.error;
+    }
+  }  // namespace
+
   // Use UDP segmentation offload if it is supported by the OS. If the NIC is capable, this will use
   // hardware acceleration to reduce CPU usage. Support for USO was introduced in Windows 10 20H1.
   bool send_batch(batched_send_info_t &send_info) {
+    send_info.allow_fallback = false;
     WSAMSG msg;
 
     // Convert the target address into a SOCKADDR
@@ -1423,11 +2058,12 @@ namespace platf {
       msg.namelen = sizeof(taddr_v4);
     }
 
-    auto const max_bufs_per_msg = send_info.payload_buffers.size() + (send_info.headers ? 1 : 0);
+    const bool has_headers = send_info.headers && send_info.header_size != 0;
+    auto const max_bufs_per_msg = send_info.payload_buffers.size() + (has_headers ? 1 : 0);
 
-    WSABUF bufs[(send_info.headers ? send_info.block_count : 1) * max_bufs_per_msg];
+    std::vector<WSABUF> bufs((has_headers ? send_info.block_count : 1) * max_bufs_per_msg);
     DWORD bufcount = 0;
-    if (send_info.headers) {
+    if (has_headers) {
       // Interleave buffers for headers and payloads
       for (auto i = 0; i < send_info.block_count; i++) {
         bufs[bufcount].buf = (char *) &send_info.headers[(send_info.block_offset + i) * send_info.header_size];
@@ -1451,7 +2087,7 @@ namespace platf {
       }
     }
 
-    msg.lpBuffers = bufs;
+    msg.lpBuffers = bufs.data();
     msg.dwBufferCount = bufcount;
     msg.dwFlags = 0;
 
@@ -1503,9 +2139,34 @@ namespace platf {
 
     msg.Control.len = cmbuflen;
 
-    // If USO is not supported, this will fail and the caller will fall back to unbatched sends.
-    DWORD bytes_sent;
-    return WSASendMsg((SOCKET) send_info.native_socket, &msg, 0, &bytes_sent, nullptr, nullptr) != SOCKET_ERROR;
+    const auto winerr = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
+    if (winerr == 0) {
+      return true;
+    }
+
+    send_info.allow_fallback = udp_send_retry::offload_fallback_error(
+      winerr, send_info.block_count > 1, send_info.header_size + send_info.payload_size, send_info.target_address.is_v6()
+    );
+    if (winerr == WSAEINTR) {
+      return false;
+    }
+    // A rejected batch otherwise turns into dozens of individual sends with
+    // no explanation at normal log levels. Bound reporting so an unsupported
+    // offload path cannot spend its send budget flooding the log.
+    thread_local std::chrono::steady_clock::time_point next_failure_log {};
+    thread_local std::uint64_t failed_batches = 0;
+    ++failed_batches;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next_failure_log) {
+      BOOST_LOG(send_info.allow_fallback ? debug : warning) << "WSASendMsg() batch failed: "sv << winerr
+                         << "; packets="sv << send_info.block_count
+                         << "; bytes="sv << send_info.block_count * (send_info.header_size + send_info.payload_size)
+                         << "; failed batches since previous report="sv << failed_batches
+                         << (send_info.allow_fallback ? "; falling back to individual sends"sv : "; batch was not sent"sv);
+      failed_batches = 0;
+      next_failure_log = now + 5s;
+    }
+    return false;
   }
 
   bool send(send_info_t &send_info) {
@@ -1578,10 +2239,27 @@ namespace platf {
 
     msg.Control.len = cmbuflen;
 
-    DWORD bytes_sent;
-    if (WSASendMsg((SOCKET) send_info.native_socket, &msg, 0, &bytes_sent, nullptr, nullptr) == SOCKET_ERROR) {
-      auto winerr = WSAGetLastError();
-      BOOST_LOG(warning) << "WSASendMsg() failed: "sv << winerr;
+    const auto winerr = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
+    if (winerr == WSAEINTR) {
+      return false;
+    }
+    if (winerr != 0) {
+      // A session stuck in a bad state fails every FEC shard of every frame,
+      // which used to flood the log with thousands of identical lines and
+      // drown out the actual failure. Log the first occurrence, then a
+      // suppressed-count summary at most once per 5 seconds.
+      static std::atomic<std::int64_t> last_log_tick {std::numeric_limits<std::int64_t>::min()};
+      static std::atomic<std::uint64_t> suppressed_count {0};
+      const auto now_tick = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      auto last = last_log_tick.load(std::memory_order_relaxed);
+      if ((last == std::numeric_limits<std::int64_t>::min() || now_tick - last >= 5) &&
+          last_log_tick.compare_exchange_strong(last, now_tick, std::memory_order_relaxed)) {
+        const auto suppressed = suppressed_count.exchange(0, std::memory_order_relaxed);
+        BOOST_LOG(warning) << "WSASendMsg() failed: "sv << winerr
+                           << (suppressed ? " (" + std::to_string(suppressed) + " similar failures suppressed)" : std::string {});
+      } else {
+        suppressed_count.fetch_add(1, std::memory_order_relaxed);
+      }
       return false;
     }
 
@@ -1737,72 +2415,682 @@ namespace platf {
       QueryPerformanceFrequency(&frequency);
       return frequency.QuadPart;
     };
-    static const double frequency = get_frequency();
-    if (frequency) {
-      return std::chrono::nanoseconds((int64_t) ((performance_counter1 - performance_counter2) * frequency / std::nano::den));
+    static const int64_t frequency = get_frequency();
+    if (frequency > 0) {
+      const int64_t ticks = performance_counter1 - performance_counter2;
+      const bool negative = ticks < 0;
+      const uint64_t abs_ticks =
+        negative ? static_cast<uint64_t>(-(ticks + 1)) + 1 : static_cast<uint64_t>(ticks);
+      const auto seconds = abs_ticks / static_cast<uint64_t>(frequency);
+      const auto remainder = abs_ticks % static_cast<uint64_t>(frequency);
+      auto nanos = seconds * static_cast<uint64_t>(std::nano::den) +
+                   (remainder * static_cast<uint64_t>(std::nano::den)) / static_cast<uint64_t>(frequency);
+      constexpr uint64_t max_nanos = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
+      if (nanos > max_nanos) {
+        nanos = max_nanos;
+      }
+      const auto signed_nanos =
+        static_cast<int64_t>(negative ? -static_cast<int64_t>(nanos) : static_cast<int64_t>(nanos));
+      return std::chrono::nanoseconds {signed_nanos};
     }
     return {};
   }
 
-  std::wstring from_utf8(const std::string_view &string) {
-    // No conversion needed if the string is empty
-    if (string.empty()) {
-      return {};
-    }
-
-    // Get the output size required to store the string
-    auto output_size = MultiByteToWideChar(CP_UTF8, 0, string.data(), string.size(), nullptr, 0);
-    if (output_size == 0) {
-      auto winerr = GetLastError();
-      BOOST_LOG(error) << "Failed to get UTF-16 buffer size: "sv << winerr;
-      return {};
-    }
-
-    // Perform the conversion
-    std::wstring output(output_size, L'\0');
-    output_size = MultiByteToWideChar(CP_UTF8, 0, string.data(), string.size(), output.data(), output.size());
-    if (output_size == 0) {
-      auto winerr = GetLastError();
-      BOOST_LOG(error) << "Failed to convert string to UTF-16: "sv << winerr;
-      return {};
-    }
-
-    return output;
-  }
-
-  std::string to_utf8(const std::wstring_view &string) {
-    // No conversion needed if the string is empty
-    if (string.empty()) {
-      return {};
-    }
-
-    // Get the output size required to store the string
-    auto output_size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, string.data(), string.size(), nullptr, 0, nullptr, nullptr);
-    if (output_size == 0) {
-      auto winerr = GetLastError();
-      BOOST_LOG(error) << "Failed to get UTF-8 buffer size: "sv << winerr;
-      return {};
-    }
-
-    // Perform the conversion
-    std::string output(output_size, '\0');
-    output_size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, string.data(), string.size(), output.data(), output.size(), nullptr, nullptr);
-    if (output_size == 0) {
-      auto winerr = GetLastError();
-      BOOST_LOG(error) << "Failed to convert string to UTF-8: "sv << winerr;
-      return {};
-    }
-
-    return output;
-  }
-
   std::string get_host_name() {
-    WCHAR hostname[256];
-    if (GetHostNameW(hostname, ARRAYSIZE(hostname)) == SOCKET_ERROR) {
-      BOOST_LOG(error) << "GetHostNameW() failed: "sv << WSAGetLastError();
-      return "Sunshine"s;
+    services::function_host_name_provider_t provider {[]() -> std::optional<std::string> {
+      WCHAR hostname[256];
+      if (GetHostNameW(hostname, ARRAYSIZE(hostname)) == SOCKET_ERROR) {
+        BOOST_LOG(error) << "GetHostNameW() failed: "sv << WSAGetLastError();
+        return std::nullopt;
+      }
+      return utf_utils::to_utf8(hostname);
+    }};
+    return services::host_name_or(provider, "Apollo");
+  }
+
+  namespace {
+    struct enumerated_adapter_t {
+      DXGI_ADAPTER_DESC1 desc {};
+      std::optional<std::string> pnp_id;
+    };
+
+    struct adapter_enumeration_t {
+      std::vector<enumerated_adapter_t> adapters;
+      bool enumeration_complete = true;
+      bool identity_complete = true;
+    };
+
+    std::optional<std::string> query_adapter_pnp_id(const LUID &adapter_luid) {
+      DISPLAYCONFIG_ADAPTER_NAME adapter_name {};
+      adapter_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+      adapter_name.header.size = sizeof(adapter_name);
+      adapter_name.header.adapterId = adapter_luid;
+      adapter_name.header.id = 0;
+      if (DisplayConfigGetDeviceInfo(&adapter_name.header) != ERROR_SUCCESS ||
+          adapter_name.adapterDevicePath[0] == L'\0' ||
+          std::find(
+            std::begin(adapter_name.adapterDevicePath),
+            std::end(adapter_name.adapterDevicePath),
+            L'\0'
+          ) == std::end(adapter_name.adapterDevicePath)) {
+        return std::nullopt;
+      }
+
+      HDEVINFO device_info_set = SetupDiCreateDeviceInfoList(nullptr, nullptr);
+      if (device_info_set == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+      }
+      const auto destroy_device_info_set = util::fail_guard([&]() {
+        SetupDiDestroyDeviceInfoList(device_info_set);
+      });
+
+      SP_DEVICE_INTERFACE_DATA interface_data {};
+      interface_data.cbSize = sizeof(interface_data);
+      if (!SetupDiOpenDeviceInterfaceW(
+            device_info_set,
+            adapter_name.adapterDevicePath,
+            0,
+            &interface_data
+          )) {
+        return std::nullopt;
+      }
+
+      DWORD detail_size = 0;
+      SetLastError(ERROR_SUCCESS);
+      if (SetupDiGetDeviceInterfaceDetailW(
+            device_info_set,
+            &interface_data,
+            nullptr,
+            0,
+            &detail_size,
+            nullptr
+          ) ||
+          GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+          detail_size < offsetof(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath) + sizeof(wchar_t)) {
+        return std::nullopt;
+      }
+
+      // SetupAPI requires an aligned variable-sized detail structure. Leave
+      // enough headroom for std::align() instead of relying on byte-vector
+      // element alignment.
+      std::vector<std::byte> detail_storage(
+        static_cast<std::size_t>(detail_size) +
+        alignof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) - 1
+      );
+      void *detail_pointer = detail_storage.data();
+      std::size_t detail_space = detail_storage.size();
+      if (!std::align(
+            alignof(SP_DEVICE_INTERFACE_DETAIL_DATA_W),
+            static_cast<std::size_t>(detail_size),
+            detail_pointer,
+            detail_space
+          )) {
+        return std::nullopt;
+      }
+
+      auto *detail = static_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W *>(detail_pointer);
+      detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+      SP_DEVINFO_DATA device_info {};
+      device_info.cbSize = sizeof(device_info);
+      if (!SetupDiGetDeviceInterfaceDetailW(
+            device_info_set,
+            &interface_data,
+            detail,
+            detail_size,
+            nullptr,
+            &device_info
+          )) {
+        return std::nullopt;
+      }
+
+      const auto path_character_count =
+        (static_cast<std::size_t>(detail_size) -
+         offsetof(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath)) /
+        sizeof(wchar_t);
+      if (std::find(
+            detail->DevicePath,
+            detail->DevicePath + path_character_count,
+            L'\0'
+          ) == detail->DevicePath + path_character_count) {
+        return std::nullopt;
+      }
+
+      DWORD instance_id_size = 0;
+      SetLastError(ERROR_SUCCESS);
+      if (SetupDiGetDeviceInstanceIdW(
+            device_info_set,
+            &device_info,
+            nullptr,
+            0,
+            &instance_id_size
+          ) ||
+          GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+          instance_id_size < 2) {
+        return std::nullopt;
+      }
+
+      std::vector<wchar_t> instance_id(instance_id_size, L'\0');
+      if (!SetupDiGetDeviceInstanceIdW(
+            device_info_set,
+            &device_info,
+            instance_id.data(),
+            instance_id_size,
+            nullptr
+          )) {
+        return std::nullopt;
+      }
+
+      const auto terminator = std::find(instance_id.begin(), instance_id.end(), L'\0');
+      if (terminator == instance_id.begin() || terminator == instance_id.end()) {
+        return std::nullopt;
+      }
+
+      auto result = to_utf8(std::wstring(instance_id.begin(), terminator));
+      if (result.empty()) {
+        return std::nullopt;
+      }
+      return result;
     }
-    return to_utf8(hostname);
+
+    adapter_enumeration_t enumerate_dxgi_adapters() {
+      adapter_enumeration_t result;
+
+      Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+      if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) {
+        result.enumeration_complete = false;
+        result.identity_complete = false;
+        return result;
+      }
+
+      for (UINT index = 0;; ++index) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        const HRESULT enum_result = factory->EnumAdapters1(index, adapter.GetAddressOf());
+        if (enum_result == DXGI_ERROR_NOT_FOUND) {
+          break;
+        }
+        if (FAILED(enum_result) || !adapter) {
+          result.enumeration_complete = false;
+          result.identity_complete = false;
+          break;
+        }
+
+        DXGI_ADAPTER_DESC1 desc {};
+        if (FAILED(adapter->GetDesc1(&desc))) {
+          result.enumeration_complete = false;
+          result.identity_complete = false;
+          continue;
+        }
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+          continue;
+        }
+
+        auto pnp_id = query_adapter_pnp_id(desc.AdapterLuid);
+        if (!pnp_id) {
+          result.identity_complete = false;
+        }
+        result.adapters.push_back(enumerated_adapter_t {
+          .desc = desc,
+          .pnp_id = std::move(pnp_id),
+        });
+      }
+
+      return result;
+    }
+
+    adapter_resolution_t resolved_adapter(const enumerated_adapter_t &adapter) {
+      return adapter_resolution_t {
+        .status = adapter_resolution_status_e::resolved,
+        .luid = adapter.desc.AdapterLuid,
+        .description = to_utf8(adapter.desc.Description),
+        .pnp_id = adapter.pnp_id.value_or(std::string {}),
+        .vendor_id = adapter.desc.VendorId,
+        .dedicated_video_memory = adapter.desc.DedicatedVideoMemory,
+        .shared_system_memory = adapter.desc.SharedSystemMemory,
+      };
+    }
+  }  // namespace
+
+  std::vector<gpu_info_t> enumerate_gpus() {
+    std::vector<gpu_info_t> result;
+
+    for (const auto &adapter : enumerate_dxgi_adapters().adapters) {
+      gpu_info_t info {};
+      info.description = to_utf8(adapter.desc.Description);
+      info.pnp_id = adapter.pnp_id.value_or(std::string {});
+      info.vendor_id = adapter.desc.VendorId;
+      info.device_id = adapter.desc.DeviceId;
+      info.dedicated_video_memory = adapter.desc.DedicatedVideoMemory;
+      result.emplace_back(std::move(info));
+    }
+
+    return result;
+  }
+
+  bool has_nvidia_gpu() {
+    constexpr std::uint32_t NVIDIA_VENDOR_ID = 0x10DE;
+    for (const auto &gpu : enumerate_gpus()) {
+      if (gpu.vendor_id == NVIDIA_VENDOR_ID) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  adapter_resolution_t resolve_adapter(
+    const std::string_view adapter_name,
+    const std::string_view adapter_pnp_id
+  ) {
+    if (adapter_name.empty() && adapter_pnp_id.empty()) {
+      return adapter_resolution_t {
+        .status = adapter_resolution_status_e::automatic,
+      };
+    }
+    const auto enumeration = enumerate_dxgi_adapters();
+    if (adapter_pnp_id.empty()) {
+      const auto wanted_name = from_utf8(std::string(adapter_name));
+      for (const auto &adapter : enumeration.adapters) {
+        if (std::wstring_view(adapter.desc.Description) == wanted_name) {
+          return resolved_adapter(adapter);
+        }
+      }
+      return adapter_resolution_t {
+        .status = enumeration.enumeration_complete ?
+                    adapter_resolution_status_e::not_found :
+                    adapter_resolution_status_e::unknown,
+      };
+    }
+
+    const enumerated_adapter_t *match = nullptr;
+    std::size_t match_count = 0;
+    bool identity_unknown =
+      !enumeration.enumeration_complete ||
+      !enumeration.identity_complete;
+    for (const auto &adapter : enumeration.adapters) {
+      if (!adapter.pnp_id) {
+        identity_unknown = true;
+        continue;
+      }
+      if (!boost::iequals(*adapter.pnp_id, adapter_pnp_id)) {
+        continue;
+      }
+      ++match_count;
+      if (!match) {
+        match = &adapter;
+      }
+    }
+
+    if (match_count > 1) {
+      return adapter_resolution_t {
+        .status = adapter_resolution_status_e::ambiguous,
+      };
+    }
+    if (match_count == 1 && match) {
+      // A unique exact match is conclusive even if another adapter failed an
+      // unrelated identity query or enumeration ended incompletely.
+      return resolved_adapter(*match);
+    }
+    if (identity_unknown) {
+      return adapter_resolution_t {
+        .status = adapter_resolution_status_e::unknown,
+      };
+    }
+    return adapter_resolution_t {
+      .status = adapter_resolution_status_e::not_found,
+    };
+  }
+
+  adapter_resolution_t resolve_output_adapter(const std::string_view output_name) {
+    if (output_name.empty()) {
+      return adapter_resolution_t {
+        .status = adapter_resolution_status_e::not_found,
+      };
+    }
+
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) {
+      return adapter_resolution_t {
+        .status = adapter_resolution_status_e::unknown,
+      };
+    }
+
+    const auto wanted_output = from_utf8(std::string(output_name));
+    bool enumeration_incomplete = false;
+    for (UINT adapter_index = 0;; ++adapter_index) {
+      Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+      const auto adapter_status = factory->EnumAdapters1(adapter_index, adapter.GetAddressOf());
+      if (adapter_status == DXGI_ERROR_NOT_FOUND) {
+        break;
+      }
+      if (FAILED(adapter_status) || !adapter) {
+        enumeration_incomplete = true;
+        break;
+      }
+
+      DXGI_ADAPTER_DESC1 adapter_desc {};
+      if (FAILED(adapter->GetDesc1(&adapter_desc))) {
+        enumeration_incomplete = true;
+        continue;
+      }
+      if (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+        continue;
+      }
+
+      for (UINT output_index = 0;; ++output_index) {
+        Microsoft::WRL::ComPtr<IDXGIOutput> output;
+        const auto output_status = adapter->EnumOutputs(output_index, output.GetAddressOf());
+        if (output_status == DXGI_ERROR_NOT_FOUND) {
+          break;
+        }
+        if (FAILED(output_status) || !output) {
+          enumeration_incomplete = true;
+          break;
+        }
+
+        DXGI_OUTPUT_DESC output_desc {};
+        if (FAILED(output->GetDesc(&output_desc))) {
+          enumeration_incomplete = true;
+          continue;
+        }
+        if (_wcsicmp(output_desc.DeviceName, wanted_output.c_str()) != 0) {
+          continue;
+        }
+
+        return adapter_resolution_t {
+          .status = adapter_resolution_status_e::resolved,
+          .luid = adapter_desc.AdapterLuid,
+          .description = to_utf8(adapter_desc.Description),
+          .pnp_id = query_adapter_pnp_id(adapter_desc.AdapterLuid).value_or(std::string {}),
+          .vendor_id = adapter_desc.VendorId,
+          .dedicated_video_memory = adapter_desc.DedicatedVideoMemory,
+          .shared_system_memory = adapter_desc.SharedSystemMemory,
+        };
+      }
+    }
+
+    return adapter_resolution_t {
+      .status = enumeration_incomplete ?
+                  adapter_resolution_status_e::unknown :
+                  adapter_resolution_status_e::not_found,
+    };
+  }
+
+  adapter_resolution_t resolve_preferred_render_adapter(
+    const std::string_view adapter_name,
+    const std::string_view adapter_pnp_id
+  ) {
+    if (!adapter_name.empty() || !adapter_pnp_id.empty()) {
+      return resolve_adapter(adapter_name, adapter_pnp_id);
+    }
+
+    const auto enumeration = enumerate_dxgi_adapters();
+    if (!enumeration.enumeration_complete) {
+      return adapter_resolution_t {
+        .status = adapter_resolution_status_e::unknown,
+      };
+    }
+
+    const enumerated_adapter_t *best = nullptr;
+    for (const auto &adapter : enumeration.adapters) {
+      if (!best ||
+          adapter.desc.DedicatedVideoMemory > best->desc.DedicatedVideoMemory ||
+          (adapter.desc.DedicatedVideoMemory == best->desc.DedicatedVideoMemory &&
+           adapter.desc.SharedSystemMemory > best->desc.SharedSystemMemory)) {
+        best = &adapter;
+      }
+    }
+    if (!best) {
+      return adapter_resolution_t {
+        .status = adapter_resolution_status_e::not_found,
+      };
+    }
+    return resolved_adapter(*best);
+  }
+
+  std::string_view adapter_resolution_status_name(const adapter_resolution_status_e status) {
+    switch (status) {
+      case adapter_resolution_status_e::automatic:
+        return "automatic";
+      case adapter_resolution_status_e::resolved:
+        return "resolved";
+      case adapter_resolution_status_e::not_found:
+        return "not-found";
+      case adapter_resolution_status_e::unknown:
+        return "unknown";
+      case adapter_resolution_status_e::ambiguous:
+        return "ambiguous";
+    }
+    return "unknown";
+  }
+
+  bool adapter_luid_equal(const LUID &lhs, const LUID &rhs) {
+    return lhs.LowPart == rhs.LowPart && lhs.HighPart == rhs.HighPart;
+  }
+
+  adapter_output_match_e adapter_drives_any_output(
+    const LUID &adapter_luid,
+    const std::vector<std::string> &output_names
+  ) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    LONG query_result = ERROR_INSUFFICIENT_BUFFER;
+    constexpr int max_query_attempts = 3;
+    for (int attempt = 0; attempt < max_query_attempts && query_result == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
+      UINT32 path_count = 0;
+      UINT32 mode_count = 0;
+      if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) {
+        return adapter_output_match_e::unknown;
+      }
+
+      path_count = std::max<UINT32>(path_count, 1);
+      mode_count = std::max<UINT32>(mode_count, 1);
+      paths.resize(path_count);
+      modes.resize(mode_count);
+      query_result = QueryDisplayConfig(
+        QDC_ONLY_ACTIVE_PATHS,
+        &path_count,
+        paths.data(),
+        &mode_count,
+        modes.data(),
+        nullptr
+      );
+      if (query_result == ERROR_SUCCESS) {
+        paths.resize(path_count);
+      }
+    }
+    if (query_result != ERROR_SUCCESS) {
+      return adapter_output_match_e::unknown;
+    }
+
+    bool relevant_name_query_failed = false;
+    for (const auto &path : paths) {
+      // targetInfo is the physical output owner. sourceInfo is used only to
+      // recover the GDI display name exposed by display enumeration.
+      if (!adapter_luid_equal(path.targetInfo.adapterId, adapter_luid)) {
+        continue;
+      }
+      if (output_names.empty()) {
+        return adapter_output_match_e::match;
+      }
+
+      DISPLAYCONFIG_SOURCE_DEVICE_NAME source_name {};
+      source_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+      source_name.header.size = sizeof(source_name);
+      source_name.header.adapterId = path.sourceInfo.adapterId;
+      source_name.header.id = path.sourceInfo.id;
+      if (DisplayConfigGetDeviceInfo(&source_name.header) != ERROR_SUCCESS ||
+          source_name.viewGdiDeviceName[0] == L'\0' ||
+          std::find(
+            std::begin(source_name.viewGdiDeviceName),
+            std::end(source_name.viewGdiDeviceName),
+            L'\0'
+          ) == std::end(source_name.viewGdiDeviceName)) {
+        relevant_name_query_failed = true;
+        continue;
+      }
+
+      const auto device_name_end = std::find(
+        std::begin(source_name.viewGdiDeviceName),
+        std::end(source_name.viewGdiDeviceName),
+        L'\0'
+      );
+      const auto device_name = to_utf8(std::wstring(
+        std::begin(source_name.viewGdiDeviceName),
+        device_name_end
+      ));
+      if (device_name.empty()) {
+        relevant_name_query_failed = true;
+        continue;
+      }
+      if (std::ranges::any_of(output_names, [&](const auto &candidate) {
+            return boost::iequals(candidate, device_name);
+          })) {
+        return adapter_output_match_e::match;
+      }
+    }
+
+    return relevant_name_query_failed ?
+             adapter_output_match_e::unknown :
+             adapter_output_match_e::no_match;
+  }
+
+  bool configured_capture_adapter_has_output(const std::vector<std::string> &display_names) {
+    if (display_names.empty()) {
+      return false;
+    }
+    if (config::video.adapter_name.empty()) {
+      return true;
+    }
+
+    // These predicates are polled from several places. Log only when their
+    // adapter-scoping result changes.
+    static std::atomic<int> last_logged_state {-1};
+    const auto log_once = [&](const int state, auto &&emit) {
+      if (last_logged_state.exchange(state) != state) {
+        emit();
+      }
+    };
+
+    const auto adapter = resolve_adapter(
+      config::video.adapter_name,
+      config::video.adapter_pnp_id
+    );
+    if (!adapter) {
+      log_once(2, [&]() {
+        BOOST_LOG(warning)
+          << "Configured capture adapter identity could not be resolved (status="
+          << adapter_resolution_status_name(adapter.status)
+          << "); treating active physical displays as present rather than creating a virtual display on an arbitrary GPU.";
+      });
+      return true;
+    }
+
+    const auto output_match = adapter_drives_any_output(*adapter.luid, display_names);
+    if (output_match == adapter_output_match_e::unknown) {
+      log_once(3, [&]() {
+        BOOST_LOG(warning)
+          << "Could not determine whether configured capture adapter '"
+          << adapter.description
+          << "' drives an active physical display; preserving the physical-display result.";
+      });
+      return true;
+    }
+    if (output_match == adapter_output_match_e::no_match) {
+      log_once(0, [&]() {
+        BOOST_LOG(info)
+          << "Active physical display(s) belong to a different GPU than configured capture adapter '"
+          << adapter.description
+          << "'. Treating this host as displayless so virtual-display creation can submit the configured render-adapter request.";
+      });
+      return false;
+    }
+
+    log_once(1, [&]() {
+      BOOST_LOG(debug) << "Configured capture adapter '" << adapter.description << "' drives an active physical display.";
+    });
+    return true;
+  }
+
+  windows_version_info_t query_windows_version() {
+    windows_version_info_t info {};
+
+    HKEY key = nullptr;
+    const auto close_key = util::fail_guard([&]() {
+      if (key) {
+        RegCloseKey(key);
+        key = nullptr;
+      }
+    });
+
+    if (RegOpenKeyExW(
+          HKEY_LOCAL_MACHINE,
+          L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+          0,
+          KEY_READ | KEY_WOW64_64KEY,
+          &key
+        ) == ERROR_SUCCESS) {
+      auto read_string = [&](const wchar_t *value_name) -> std::string {
+        if (!key) {
+          return {};
+        }
+        DWORD type = 0;
+        DWORD size = 0;
+        LONG status = RegGetValueW(key, nullptr, value_name, RRF_RT_REG_SZ, &type, nullptr, &size);
+        if (status != ERROR_SUCCESS || size == 0) {
+          return {};
+        }
+        std::vector<wchar_t> buffer(size / sizeof(wchar_t));
+        status = RegGetValueW(key, nullptr, value_name, RRF_RT_REG_SZ, &type, buffer.data(), &size);
+        if (status != ERROR_SUCCESS || buffer.empty()) {
+          return {};
+        }
+        if (buffer.back() == L'\0') {
+          buffer.pop_back();
+        }
+        return to_utf8(std::wstring(buffer.begin(), buffer.end()));
+      };
+
+      info.display_version = read_string(L"DisplayVersion");
+      info.release_id = read_string(L"ReleaseId");
+      info.product_name = read_string(L"ProductName");
+      info.current_build = read_string(L"CurrentBuild");
+      if (info.current_build.empty()) {
+        info.current_build = read_string(L"CurrentBuildNumber");
+      }
+
+      auto build_number_str = read_string(L"CurrentBuildNumber");
+      if (!build_number_str.empty()) {
+        try {
+          info.build_number = static_cast<std::uint32_t>(std::stoul(build_number_str));
+        } catch (...) {
+          info.build_number.reset();
+        }
+      }
+    }
+
+    RTL_OSVERSIONINFOW version_info {};
+    version_info.dwOSVersionInfoSize = sizeof(version_info);
+    if (NT_SUCCESS(RtlGetVersion(&version_info))) {
+      info.major_version = version_info.dwMajorVersion;
+      info.minor_version = version_info.dwMinorVersion;
+      if (!info.build_number) {
+        info.build_number = version_info.dwBuildNumber;
+      }
+      if (info.current_build.empty() && info.build_number) {
+        info.current_build = std::to_string(*info.build_number);
+      }
+    }
+
+    return info;
+  }
+
+  bool is_windows_11_or_later() {
+    // Windows 11 shipped as build 22000; treat an unreadable build number as Windows 11
+    // so feature defaults aren't downgraded on a fluke.
+    static const bool result = []() {
+      const auto version = query_windows_version();
+      return !version.build_number.has_value() || *version.build_number >= 22000;
+    }();
+    return result;
   }
 
   class win32_high_precision_timer: public high_precision_timer {
@@ -1837,11 +3125,29 @@ namespace platf {
         BOOST_LOG(error) << "Attempting high_precision_timer::sleep_for() with unexpectedly large duration (>5s)";
         return;
       }
+      if (duration == 0s) {
+        return;
+      }
 
       LARGE_INTEGER due_time;
-      due_time.QuadPart = duration.count() / -100;
-      SetWaitableTimer(timer, &due_time, 0, nullptr, nullptr, false);
-      WaitForSingleObject(timer, INFINITE);
+      due_time.QuadPart = -std::max<std::int64_t>(1, (duration.count() + 99) / 100);
+      if (!SetWaitableTimer(timer, &due_time, 0, nullptr, nullptr, false)) {
+        if (!failure_logged) {
+          failure_logged = true;
+          BOOST_LOG(error) << "Unable to arm high_precision_timer: " << GetLastError();
+        }
+        return;
+      }
+      // A failed timer must not hang a sender or capture thread indefinitely.
+      // Scheduling can overshoot a requested interval; this timeout bounds the
+      // wait operation rather than promising a strict wall-clock wake-up time.
+      const auto timeout_ms = std::chrono::ceil<std::chrono::milliseconds>(duration).count() + 1;
+      if (WaitForSingleObject(timer, static_cast<DWORD>(timeout_ms)) == WAIT_FAILED) {
+        if (!failure_logged) {
+          failure_logged = true;
+          BOOST_LOG(error) << "Unable to wait for high_precision_timer: " << GetLastError();
+        }
+      }
     }
 
     operator bool() override {
@@ -1850,6 +3156,7 @@ namespace platf {
 
   private:
     HANDLE timer = nullptr;
+    bool failure_logged = false;
   };
 
   std::unique_ptr<high_precision_timer> create_high_precision_timer() {
@@ -1857,30 +3164,61 @@ namespace platf {
   }
 
   std::string
-  get_clipboard() {
-    std::string currentClipboard = to_utf8(getClipboardData());
+    get_clipboard() {
+    std::string currentClipboard = utf_utils::to_utf8(getClipboardData());
     return currentClipboard;
   }
 
   bool
-  set_clipboard(const std::string& content) {
-    std::wstring cpContent = from_utf8(ensureCrLf(content));
+    set_clipboard(const std::string &content) {
+    std::wstring cpContent = utf_utils::from_utf8(ensureCrLf(content));
     return !setClipboardData(cpContent);
+  }
+
+  bool getFileVersionInfo(const std::filesystem::path &file_path, std::string &version_str) {
+    DWORD handle = 0;
+    DWORD size = GetFileVersionInfoSizeW(file_path.wstring().c_str(), &handle);
+    if (size == 0) {
+      return false;
+    }
+
+    std::vector<BYTE> buffer(size);
+    if (!GetFileVersionInfoW(file_path.wstring().c_str(), handle, size, buffer.data())) {
+      return false;
+    }
+
+    VS_FIXEDFILEINFO *file_info = nullptr;
+    if (UINT file_info_size = 0; !VerQueryValueW(buffer.data(), L"\\", (LPVOID *) &file_info, &file_info_size)) {
+      return false;
+    }
+
+    DWORD major = HIWORD(file_info->dwFileVersionMS);
+    DWORD minor = LOWORD(file_info->dwFileVersionMS);
+    DWORD build = HIWORD(file_info->dwFileVersionLS);
+    DWORD revision = LOWORD(file_info->dwFileVersionLS);
+
+    version_str = std::format("{}.{}.{}.{}", major, minor, build, revision);
+
+    return true;
+  }
+
+  std::string resolve_render_device() {
+    return {};
   }
 }  // namespace platf
 
-static std::string ensureCrLf(const std::string& utf8Str) {
-    std::string result;
-    result.reserve(utf8Str.size() + utf8Str.size() / 2); // Reserve extra space
+static std::string ensureCrLf(const std::string &utf8Str) {
+  std::string result;
+  result.reserve(utf8Str.size() + utf8Str.size() / 2);  // Reserve extra space
 
-    for (size_t i = 0; i < utf8Str.size(); ++i) {
-        if (utf8Str[i] == '\n' && (i == 0 || utf8Str[i - 1] != '\r')) {
-            result += '\r'; // Add \r before \n if not present
-        }
-        result += utf8Str[i]; // Always add the current character
+  for (size_t i = 0; i < utf8Str.size(); ++i) {
+    if (utf8Str[i] == '\n' && (i == 0 || utf8Str[i - 1] != '\r')) {
+      result += '\r';  // Add \r before \n if not present
     }
+    result += utf8Str[i];  // Always add the current character
+  }
 
-    return result;
+  return result;
 }
 
 static std::wstring getClipboardData() {
@@ -1896,7 +3234,7 @@ static std::wstring getClipboardData() {
     return L"";
   }
 
-  wchar_t* pszText = static_cast<wchar_t*>(GlobalLock(hData));
+  wchar_t *pszText = static_cast<wchar_t *>(GlobalLock(hData));
   if (pszText == nullptr) {
     BOOST_LOG(warning) << "Failed to lock clipboard data.";
     CloseClipboard();
@@ -1911,7 +3249,7 @@ static std::wstring getClipboardData() {
   return ret;
 }
 
-static int setClipboardData(const std::wstring& utf16Str) {
+static int setClipboardData(const std::wstring &utf16Str) {
   if (!OpenClipboard(nullptr)) {
     BOOST_LOG(warning) << "Failed to open clipboard.";
     return 1;
@@ -1932,7 +3270,7 @@ static int setClipboardData(const std::wstring& utf16Str) {
   }
 
   // Lock the global memory and copy the text
-  char* pGlobal = static_cast<char*>(GlobalLock(hGlobal));
+  char *pGlobal = static_cast<char *>(GlobalLock(hGlobal));
   if (pGlobal == nullptr) {
     BOOST_LOG(warning) << "Failed to lock global memory.";
     GlobalFree(hGlobal);
@@ -1955,7 +3293,3 @@ static int setClipboardData(const std::wstring& utf16Str) {
 
   return 0;
 }
-
-#ifdef BOOST_PROCESS_VERSION
-  #undef BOOST_PROCESS_VERSION
-#endif

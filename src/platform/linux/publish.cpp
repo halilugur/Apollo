@@ -345,7 +345,7 @@ namespace platf::publish {
         avahi::PROTO_UNSPEC,
         avahi::PublishFlags(0),
         name.get(),
-        SERVICE_TYPE,
+        platf::SERVICE_TYPE.data(),
         nullptr,
         nullptr,
         net::map_port(nvhttp::PORT_HTTP),
@@ -366,7 +366,7 @@ namespace platf::publish {
           return;
         }
 
-        BOOST_LOG(error) << "Failed to add "sv << SERVICE_TYPE << " service: "sv << avahi::strerror(ret);
+        BOOST_LOG(error) << "Failed to add "sv << platf::SERVICE_TYPE << " service: "sv << avahi::strerror(ret);
         return;
       }
 
@@ -415,6 +415,8 @@ namespace platf::publish {
       if (poll_thread.joinable()) {
         poll_thread.join();
       }
+
+      poll.reset();
     }
   };
 
@@ -422,6 +424,8 @@ namespace platf::publish {
     if (avahi::init_client()) {
       return nullptr;
     }
+
+    platf::set_thread_name("publish::avahi");
 
     int avhi_error;
 
@@ -443,6 +447,12 @@ namespace platf::publish {
       return nullptr;
     }
 
-    return std::make_unique<deinit_t>(std::thread {avahi::simple_poll_loop, poll.get()});
+    return std::make_unique<deinit_t>(std::thread {[]() {
+      avahi::simple_poll_loop(poll.get());
+      // The poll loop no longer services this client after shutdown or failure.
+      // Its entry group is owned by the client, so never retain a dangling group.
+      client.reset();
+      group = nullptr;
+    }});
   }
 }  // namespace platf::publish

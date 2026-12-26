@@ -6,9 +6,13 @@
 
 // standard includes
 #include <algorithm>
+#include <cctype>
 #include <condition_variable>
+#include <cstddef>
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -16,8 +20,6 @@
 #include <type_traits>
 #include <variant>
 #include <vector>
-
-#include <nlohmann/json.hpp>
 
 #define KITTY_WHILE_LOOP(x, y, z) \
   { \
@@ -206,10 +208,10 @@ namespace util {
 
     buf.reserve(data_len);
 
-    auto *data = (uint8_t *) &_struct;
+    auto const *data = reinterpret_cast<std::byte const *>(&_struct);
 
     for (size_t x = 0; x < data_len; ++x) {
-      buf.push_back(data[x]);
+      buf.push_back(std::to_integer<uint8_t>(data[x]));
     }
   }
 
@@ -307,6 +309,10 @@ namespace util {
     std::string hex;
     hex.resize(str_size);
 
+    if (begin == end) {
+      return hex;
+    }
+
     const char _bits[16] {
       '0',
       '1',
@@ -367,7 +373,7 @@ namespace util {
       return true;
     };
 
-    auto buf_size = std::count_if(std::begin(hex), std::end(hex), is_convertable) / 2;
+    auto buf_size = std::min<std::size_t>(std::count_if(std::begin(hex), std::end(hex), is_convertable) / 2, sizeof(T));
     auto padding = sizeof(T) - buf_size;
 
     const char *data = hex.data() + hex.size() - 1;
@@ -456,20 +462,45 @@ namespace util {
   }
 
   template<typename T>
-  T get_non_string_json_value(const nlohmann::json& j, const std::string& key, const T& default_value = T{}) {
-    if (!j.contains(key))
+  T get_non_string_json_value(const nlohmann::json &j, const std::string &key, const T &default_value = T {}) {
+    if (!j.contains(key)) {
       return default_value;
-    const auto& val = j.at(key);
-    if (val.is_number() || val.is_boolean())
+    }
+    const auto &val = j.at(key);
+    if (val.is_number() || val.is_boolean()) {
       return val.get<T>();
+    }
     if (val.is_string()) {
       std::string s = val.get<std::string>();
-      if constexpr (std::is_same_v<T, int>) {
-        return std::stoi(s);
-      } else if constexpr (std::is_same_v<T, double>) {
-        return std::stod(s);
-      } else if constexpr (std::is_same_v<T, bool>) {
-        return s == "true";
+      if constexpr (std::is_same_v<T, bool>) {
+        std::string lowered;
+        lowered.resize(s.size());
+        std::transform(s.begin(), s.end(), lowered.begin(), [](unsigned char ch) {
+          return static_cast<char>(std::tolower(ch));
+        });
+        if (lowered == "true" || lowered == "1" || lowered == "yes") {
+          return true;
+        }
+        if (lowered == "false" || lowered == "0" || lowered == "no") {
+          return false;
+        }
+        return default_value;
+      } else if constexpr (std::is_integral_v<T>) {
+        try {
+          if constexpr (std::is_signed_v<T>) {
+            return static_cast<T>(std::stoll(s));
+          } else {
+            return static_cast<T>(std::stoull(s));
+          }
+        } catch (...) {
+          return default_value;
+        }
+      } else if constexpr (std::is_floating_point_v<T>) {
+        try {
+          return static_cast<T>(std::stod(s));
+        } catch (...) {
+          return default_value;
+        }
       } else if constexpr (std::is_same_v<T, std::string>) {
         return s;
       } else {
@@ -1092,4 +1123,77 @@ namespace util {
       return endian_helper<T>::big(x);
     }
   }  // namespace endian
+
+  namespace packet {
+    inline bool has_range(const std::string_view &payload, std::size_t offset, std::size_t length) {
+      return offset <= payload.size() && length <= payload.size() - offset;
+    }
+
+    inline std::optional<std::string_view> slice(const std::string_view &payload, std::size_t offset, std::size_t length) {
+      if (!has_range(payload, offset, length)) {
+        return std::nullopt;
+      }
+      return payload.substr(offset, length);
+    }
+
+    template<typename T>
+    inline std::optional<T> read_raw(const std::string_view &payload, std::size_t offset = 0) {
+      T value {};
+      if (!has_range(payload, offset, sizeof(T))) {
+        return std::nullopt;
+      }
+      std::memcpy(&value, payload.data() + offset, sizeof(T));
+      return value;
+    }
+
+    template<typename T>
+    inline std::optional<T> read_le(const std::string_view &payload, std::size_t offset = 0) {
+      auto value = read_raw<T>(payload, offset);
+      if (!value) {
+        return std::nullopt;
+      }
+      return endian::little(*value);
+    }
+
+    template<typename T>
+    inline std::optional<T> read_be(const std::string_view &payload, std::size_t offset = 0) {
+      auto value = read_raw<T>(payload, offset);
+      if (!value) {
+        return std::nullopt;
+      }
+      return endian::big(*value);
+    }
+
+    inline std::optional<std::uint8_t> read_u8(const std::string_view &payload, std::size_t offset = 0) {
+      return read_raw<std::uint8_t>(payload, offset);
+    }
+
+    inline std::optional<std::uint16_t> read_u16_le(const std::string_view &payload, std::size_t offset = 0) {
+      return read_le<std::uint16_t>(payload, offset);
+    }
+
+    inline std::optional<std::uint16_t> read_u16_be(const std::string_view &payload, std::size_t offset = 0) {
+      return read_be<std::uint16_t>(payload, offset);
+    }
+
+    inline std::optional<std::uint32_t> read_u32_le(const std::string_view &payload, std::size_t offset = 0) {
+      return read_le<std::uint32_t>(payload, offset);
+    }
+
+    inline std::optional<std::uint32_t> read_u32_be(const std::string_view &payload, std::size_t offset = 0) {
+      return read_be<std::uint32_t>(payload, offset);
+    }
+
+    inline std::optional<std::int32_t> read_i32_le(const std::string_view &payload, std::size_t offset = 0) {
+      return read_le<std::int32_t>(payload, offset);
+    }
+
+    inline std::optional<std::int32_t> read_i32_be(const std::string_view &payload, std::size_t offset = 0) {
+      return read_be<std::int32_t>(payload, offset);
+    }
+
+    inline std::optional<std::int64_t> read_i64_le(const std::string_view &payload, std::size_t offset = 0) {
+      return read_le<std::int64_t>(payload, offset);
+    }
+  }  // namespace packet
 }  // namespace util

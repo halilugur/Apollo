@@ -126,6 +126,18 @@ namespace platf::keyboard {
     {KEY_F10, 0x79},
     {KEY_F11, 0x7A},
     {KEY_F12, 0x7B},
+    {KEY_F13, 0x7C},
+    {KEY_F14, 0x7D},
+    {KEY_F15, 0x7E},
+    {KEY_F16, 0x7F},
+    {KEY_F17, 0x80},
+    {KEY_F18, 0x81},
+    {KEY_F19, 0x82},
+    {KEY_F20, 0x83},
+    {KEY_F21, 0x84},
+    {KEY_F22, 0x85},
+    {KEY_F23, 0x86},
+    {KEY_F24, 0x87},
     {KEY_NUMLOCK, 0x90},
     {KEY_SCROLLLOCK, 0x91},
     {KEY_LEFTSHIFT, 0xA0},
@@ -166,7 +178,7 @@ namespace platf::keyboard {
       auto utf32_str = boost::locale::conv::utf_to_utf<char32_t>(utf8_str);
       /* To HEX string */
       auto hex_unicode = to_hex(utf32_str);
-      BOOST_LOG(debug) << "Unicode, typing U+"sv << hex_unicode;
+      BOOST_LOG(verbose) << "Unicode, typing U+"sv << hex_unicode;
 
       /* pressing <CTRL> + <SHIFT> + U */
       (*raw->keyboard).press(0xA2);  // LEFTCTRL

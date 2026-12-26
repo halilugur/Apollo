@@ -93,34 +93,18 @@ namespace net {
     return "wan"sv;
   }
 
-  af_e af_from_enum_string(const std::string_view &view) {
-    if (view == "ipv4") {
-      return IPV4;
-    }
-    if (view == "both") {
-      return BOTH;
-    }
-
-    // avoid warning
-    return BOTH;
+  std::string get_bind_address(const af_e af) {
+    return select_bind_address(config::sunshine.bind_address, af);
   }
 
-  std::string_view af_to_any_address_string(af_e af) {
-    switch (af) {
-      case IPV4:
-        return "0.0.0.0"sv;
-      case BOTH:
-        return "::"sv;
-    }
-
-    // avoid warning
-    return "::"sv;
+  boost::asio::ip::udp udp_protocol_for_address(const boost::asio::ip::address &address) {
+    return address.is_v6() ? boost::asio::ip::udp::v6() : boost::asio::ip::udp::v4();
   }
 
   boost::asio::ip::address normalize_address(boost::asio::ip::address address) {
     // Convert IPv6-mapped IPv4 addresses into regular IPv4 addresses
     if (address.is_v6()) {
-      auto v6 = address.to_v6();
+      const auto v6 = address.to_v6();
       if (v6.is_v4_mapped()) {
         return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, v6);
       }
@@ -136,8 +120,12 @@ namespace net {
   std::string addr_to_url_escaped_string(boost::asio::ip::address address) {
     address = normalize_address(address);
     if (address.is_v6()) {
+      auto host = address.to_string();
+      if (const auto scope_separator = host.find('%'); scope_separator != std::string::npos) {
+        host.replace(scope_separator, 1, "%25");
+      }
       std::stringstream ss;
-      ss << '[' << address.to_string() << ']';
+      ss << '[' << host << ']';
       return ss.str();
     } else {
       return address.to_string();
@@ -159,15 +147,23 @@ namespace net {
       enet_initialize();
     });
 
-    auto any_addr = net::af_to_any_address_string(af);
-    enet_address_set_host(&addr, any_addr.data());
+    const auto bind_addr = net::get_bind_address(af);
+    enet_address_set_host(&addr, bind_addr.c_str());
     enet_address_set_port(&addr, port);
 
-    // Maximum of 128 clients, which should be enough for anyone
-    auto host = host_t {enet_host_create(af == IPV4 ? AF_INET : AF_INET6, &addr, 128, 0, 0, 0)};
+    // The socket family must match the bind address: an AF_INET6 socket cannot
+    // bind an IPv4 bind_address even when address_family is set to "both".
+    boost::system::error_code ec;
+    const auto parsed_bind_addr = boost::asio::ip::make_address(bind_addr, ec);
+    const bool use_ipv4 = ec ? af == IPV4 : parsed_bind_addr.is_v4();
 
-    // Enable opportunistic QoS tagging (automatically disables if the network appears to drop tagged packets)
-    enet_socket_set_option(host->socket, ENET_SOCKOPT_QOS, 1);
+    // Maximum of 128 clients, which should be enough for anyone
+    auto host = host_t {enet_host_create(use_ipv4 ? AF_INET : AF_INET6, &addr, 128, 0, 0, 0)};
+
+    if (host) {
+      // Enable opportunistic QoS tagging (automatically disables if the network appears to drop tagged packets)
+      enet_socket_set_option(host->socket, ENET_SOCKOPT_QOS, 1);
+    }
 
     return host;
   }
@@ -196,31 +192,4 @@ namespace net {
     return mapped_port;
   }
 
-  /**
-   * @brief Returns a string for use as the instance name for mDNS.
-   * @param hostname The hostname to use for instance name generation.
-   * @return Hostname-based instance name or "Apollo" if hostname is invalid.
-   */
-  std::string mdns_instance_name(const std::string_view &hostname) {
-    // Start with the unmodified hostname
-    std::string instancename {hostname.data(), hostname.size()};
-
-    // Truncate to 63 characters per RFC 6763 section 7.2.
-    if (instancename.size() > 63) {
-      instancename.resize(63);
-    }
-
-    for (auto i = 0; i < instancename.size(); i++) {
-      // Replace any spaces with dashes
-      if (instancename[i] == ' ') {
-        instancename[i] = '-';
-      } else if (!std::isalnum(instancename[i]) && instancename[i] != '-') {
-        // Stop at the first invalid character
-        instancename.resize(i);
-        break;
-      }
-    }
-
-    return !instancename.empty() ? instancename : "Apollo";
-  }
 }  // namespace net

@@ -1,1625 +1,1118 @@
-#include <windows.h>
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <cstring>
-#include <iostream>
-#include <map>
-#include <mutex>
-#include <vector>
-#include <setupapi.h>
-#include <initguid.h>
-#include <combaseapi.h>
-#include <thread>
-
-#include <wrl/client.h>
-#include <dxgi.h>
-#include <highlevelmonitorconfigurationapi.h>
-#include <physicalmonitorenumerationapi.h>
-#include <dxgi1_6.h>
-
-#include "src/logging.h"
+#include "src/platform/windows/display_helper_borrow_native.h"
 #include "virtual_display.h"
 
-using namespace SUDOVDA;
-using namespace std::literals;
+#include "src/config.h"
+#include "src/color_profile_policy.h"
+#include "src/display_device.h"
+#include "src/logging.h"
+#include "src/platform/windows/display_helper_coordinator.h"
+#include "src/platform/windows/misc.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <icm.h>
+#include <iterator>
+#include <limits>
+#include <utility>
+#include <vector>
+
+#include <boost/algorithm/string/predicate.hpp>
+
+#ifndef CPST_EXTENDED_DISPLAY_COLOR_MODE
+  // MinGW headers may not expose the extended display color mode constant.
+  #define CPST_EXTENDED_DISPLAY_COLOR_MODE 8
+#endif
+
+namespace {
+  struct advanced_color_target_t {
+    LUID target_adapter_id {};
+    LUID source_adapter_id {};
+    UINT32 source_id {};
+  };
+
+  struct advanced_color_api_t {
+    using add_fn_t = HRESULT(WINAPI *)(WCS_PROFILE_MANAGEMENT_SCOPE, PCWSTR, LUID, UINT32, BOOL, BOOL);
+    using remove_fn_t = HRESULT(WINAPI *)(WCS_PROFILE_MANAGEMENT_SCOPE, PCWSTR, LUID, UINT32, BOOL);
+    using get_default_fn_t = HRESULT(WINAPI *)(WCS_PROFILE_MANAGEMENT_SCOPE, LUID, UINT32, COLORPROFILETYPE, COLORPROFILESUBTYPE, LPWSTR *);
+
+    add_fn_t add {};
+    remove_fn_t remove {};
+    get_default_fn_t get_default {};
+
+    bool available() const {
+      return add && remove && get_default;
+    }
+  };
+
+  const advanced_color_api_t &advanced_color_api() {
+    static const advanced_color_api_t api = []() {
+      advanced_color_api_t result;
+      const HMODULE module = LoadLibraryExW(L"Mscms.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+      if (!module) {
+        return result;
+      }
+      result.add = reinterpret_cast<advanced_color_api_t::add_fn_t>(GetProcAddress(module, "ColorProfileAddDisplayAssociation"));
+      result.remove = reinterpret_cast<advanced_color_api_t::remove_fn_t>(GetProcAddress(module, "ColorProfileRemoveDisplayAssociation"));
+      result.get_default = reinterpret_cast<advanced_color_api_t::get_default_fn_t>(GetProcAddress(module, "ColorProfileGetDisplayDefault"));
+      return result;
+    }();
+    return api;
+  }
+
+  std::optional<advanced_color_target_t> advanced_color_target_for_monitor(const std::wstring &monitor_device_path) {
+    if (monitor_device_path.empty()) {
+      return std::nullopt;
+    }
+
+    constexpr UINT32 flags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      UINT32 path_count = 0;
+      UINT32 mode_count = 0;
+      const LONG size_status = GetDisplayConfigBufferSizes(flags, &path_count, &mode_count);
+      if (size_status != ERROR_SUCCESS) {
+        return std::nullopt;
+      }
+
+      std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+      std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+      const LONG query_status = QueryDisplayConfig(
+        flags,
+        &path_count,
+        path_count ? paths.data() : nullptr,
+        &mode_count,
+        mode_count ? modes.data() : nullptr,
+        nullptr
+      );
+      if (query_status == ERROR_INSUFFICIENT_BUFFER) {
+        continue;
+      }
+      if (query_status != ERROR_SUCCESS) {
+        return std::nullopt;
+      }
+
+      paths.resize(path_count);
+      for (const auto &path : paths) {
+        DISPLAYCONFIG_TARGET_DEVICE_NAME target_name {};
+        target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target_name.header.size = sizeof(target_name);
+        target_name.header.adapterId = path.targetInfo.adapterId;
+        target_name.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&target_name.header) != ERROR_SUCCESS ||
+            target_name.monitorDevicePath[0] == L'\0') {
+          continue;
+        }
+        if (_wcsicmp(target_name.monitorDevicePath, monitor_device_path.c_str()) == 0) {
+          return advanced_color_target_t {
+            path.targetInfo.adapterId,
+            path.sourceInfo.adapterId,
+            path.sourceInfo.id
+          };
+        }
+      }
+      if (attempt + 1 < 3) {
+        Sleep(100);
+      }
+    }
+    return std::nullopt;
+  }
+
+  WCS_PROFILE_MANAGEMENT_SCOPE profile_scope(const bool system_wide) {
+    return system_wide ? WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE : WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER;
+  }
+
+  constexpr std::array<std::uint32_t, 12> kWindowsScalePercentages {
+    100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500
+  };
+
+  struct sunshine_displayconfig_get_dpi_scale_t {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header {};
+    std::int32_t min_scale_relative {};
+    std::int32_t current_scale_relative {};
+    std::int32_t max_scale_relative {};
+  };
+
+  struct sunshine_displayconfig_set_dpi_scale_t {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header {};
+    std::int32_t scale_relative {};
+  };
+
+  constexpr auto kDisplayConfigGetDpiScale = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
+  constexpr auto kDisplayConfigSetDpiScale = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
+
+  void initialize_dpi_header(
+    DISPLAYCONFIG_DEVICE_INFO_HEADER &header,
+    const advanced_color_target_t &target,
+    const DISPLAYCONFIG_DEVICE_INFO_TYPE type,
+    const std::uint32_t size
+  ) {
+    header.type = type;
+    header.size = size;
+    header.adapterId = target.source_adapter_id;
+    header.id = target.source_id;
+  }
+
+  std::optional<std::size_t> scale_index(const std::int64_t index) {
+    if (index < 0 || static_cast<std::size_t>(index) >= kWindowsScalePercentages.size()) {
+      return std::nullopt;
+    }
+    return static_cast<std::size_t>(index);
+  }
+
+  std::optional<std::wstring> utf8_to_wide(const std::string_view value) {
+    if (value.empty() || value.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+      return std::nullopt;
+    }
+    const int input_size = static_cast<int>(value.size());
+    const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), input_size, nullptr, 0);
+    if (required <= 0) {
+      return std::nullopt;
+    }
+    std::wstring result(static_cast<std::size_t>(required), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), input_size, result.data(), required) != required) {
+      return std::nullopt;
+    }
+    return result;
+  }
+
+  std::optional<std::filesystem::path> hdr_profile_path(const std::string_view selection) {
+    const auto selection_w = utf8_to_wide(selection);
+    if (!selection_w) {
+      return std::nullopt;
+    }
+    const auto filename = std::filesystem::path(*selection_w).filename().wstring();
+    if (filename.empty()) {
+      return std::nullopt;
+    }
+
+    std::array<wchar_t, MAX_PATH> system_directory {};
+    const UINT length = GetSystemDirectoryW(system_directory.data(), static_cast<UINT>(system_directory.size()));
+    if (length == 0 || length >= system_directory.size()) {
+      return std::nullopt;
+    }
+    const auto color_directory = std::filesystem::path(system_directory.data()) / L"spool" / L"drivers" / L"color";
+    std::vector<std::wstring> candidates {filename};
+    if (!std::filesystem::path(filename).has_extension()) {
+      candidates.push_back(filename + L".icm");
+      candidates.push_back(filename + L".icc");
+    }
+    for (const auto &candidate_name : candidates) {
+      const auto candidate = color_directory / candidate_name;
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(candidate, ec)) {
+        return candidate;
+      }
+    }
+    return std::nullopt;
+  }
+
+  std::uint32_t read_be_u32(const std::vector<std::uint8_t> &bytes, const std::size_t offset) {
+    return (static_cast<std::uint32_t>(bytes[offset]) << 24) |
+           (static_cast<std::uint32_t>(bytes[offset + 1]) << 16) |
+           (static_cast<std::uint32_t>(bytes[offset + 2]) << 8) |
+           static_cast<std::uint32_t>(bytes[offset + 3]);
+  }
+}  // namespace
 
 namespace VDISPLAY {
-// {dff7fd29-5b75-41d1-9731-b32a17a17104}
-// static const GUID DEFAULT_DISPLAY_GUID = { 0xdff7fd29, 0x5b75, 0x41d1, { 0x97, 0x31, 0xb3, 0x2a, 0x17, 0xa1, 0x71, 0x04 } };
+  HANDLE VIRTUAL_DISPLAY_DRIVER_HANDLE = INVALID_HANDLE_VALUE;
 
-HANDLE SUDOVDA_DRIVER_HANDLE = INVALID_HANDLE_VALUE;
+  std::optional<std::wstring> get_advanced_color_profile(
+    const std::wstring &monitor_device_path,
+    const bool system_wide
+  ) {
+    const auto target = advanced_color_target_for_monitor(monitor_device_path);
+    const auto &api = advanced_color_api();
+    if (!target || !api.available()) {
+      return std::nullopt;
+    }
+
+    LPWSTR profile_name = nullptr;
+    const HRESULT status = api.get_default(
+      profile_scope(system_wide),
+      target->target_adapter_id,
+      target->source_id,
+      CPT_ICC,
+      static_cast<COLORPROFILESUBTYPE>(CPST_EXTENDED_DISPLAY_COLOR_MODE),
+      &profile_name
+    );
+    if (FAILED(status) || !profile_name || profile_name[0] == L'\0') {
+      if (profile_name) {
+        LocalFree(profile_name);
+      }
+      return std::nullopt;
+    }
+
+    std::wstring result {profile_name};
+    LocalFree(profile_name);
+    return result;
+  }
+
+  advanced_color_profile_result_t set_advanced_color_profile(
+    const std::wstring &monitor_device_path,
+    const std::wstring &profile_name,
+    const bool system_wide
+  ) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return {};
+    advanced_color_profile_result_t result;
+    const auto &api = advanced_color_api();
+    result.api_available = api.available();
+    const auto target = advanced_color_target_for_monitor(monitor_device_path);
+    result.target_found = target.has_value();
+    if (!target || profile_name.empty() || !result.api_available) {
+      return result;
+    }
+
+    result.attempted = true;
+    const auto scope = profile_scope(system_wide);
+    result.association_status = api.add(
+      scope,
+      profile_name.c_str(),
+      target->target_adapter_id,
+      target->source_id,
+      TRUE,
+      TRUE
+    );
+    // add(setAsDefault=TRUE) already activates the profile. A second default
+    // assignment duplicates the display notification and can mask add failures.
+    result.success = SUCCEEDED(result.association_status);
+    return result;
+  }
+
+  bool associate_hdr_profile(
+    const std::wstring &monitor_device_path,
+    const std::wstring &profile_name,
+    const bool system_wide,
+    const std::function<bool(LSTATUS *)> &legacy_association,
+    LSTATUS *out_status
+  ) {
+    return color_profile_policy::associate(
+      [&]() {
+        const auto result = set_advanced_color_profile(monitor_device_path, profile_name, system_wide);
+        if (out_status) {
+          *out_status = result.success ? ERROR_SUCCESS :
+                        !result.target_found ? ERROR_NOT_FOUND :
+                        HRESULT_FACILITY(result.association_status) == FACILITY_WIN32 ?
+                          HRESULT_CODE(result.association_status) : ERROR_GEN_FAILURE;
+        }
+        if (result.api_available && !result.success) {
+          BOOST_LOG(warning) << "HDR profile: Advanced Color activation failed (hr=0x"
+                             << std::hex << static_cast<unsigned long>(result.association_status) << std::dec
+                             << ", scope=" << (system_wide ? "system_wide" : "current_user")
+                             << "); no registry association written.";
+        }
+        return result;
+      },
+      [&]() { return legacy_association(out_status); }
+    );
+  }
+
+  advanced_color_profile_result_t remove_advanced_color_profile(
+    const std::wstring &monitor_device_path,
+    const std::wstring &profile_name,
+    const bool system_wide
+  ) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return {};
+    advanced_color_profile_result_t result;
+    const auto &api = advanced_color_api();
+    result.api_available = api.available();
+    const auto target = advanced_color_target_for_monitor(monitor_device_path);
+    result.target_found = target.has_value();
+    if (!target || profile_name.empty() || !result.api_available) {
+      return result;
+    }
+
+    result.attempted = true;
+    result.association_status = api.remove(
+      profile_scope(system_wide),
+      profile_name.c_str(),
+      target->target_adapter_id,
+      target->source_id,
+      TRUE
+    );
+    result.success = SUCCEEDED(result.association_status);
+    return result;
+  }
+
+  display_scale_result_t set_display_scale_percent(
+    const std::wstring &monitor_device_path,
+    const std::uint32_t scale_percent
+  ) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return {};
+    display_scale_result_t result;
+    result.requested_percent = scale_percent;
+
+    const auto desired = std::ranges::find(kWindowsScalePercentages, scale_percent);
+    if (desired == kWindowsScalePercentages.end()) {
+      result.status = ERROR_INVALID_PARAMETER;
+      return result;
+    }
+    const auto desired_index = static_cast<std::int32_t>(std::distance(kWindowsScalePercentages.begin(), desired));
+
+    if (!is_virtual_display_monitor_path(monitor_device_path)) {
+      BOOST_LOG(warning) << "Virtual display scale: refusing to write Windows DPI for an unverified monitor path.";
+      result.status = ERROR_NOT_FOUND;
+      return result;
+    }
+
+    const auto target = advanced_color_target_for_monitor(monitor_device_path);
+    result.target_found = target.has_value();
+    if (!target) {
+      result.status = ERROR_NOT_FOUND;
+      return result;
+    }
+
+    sunshine_displayconfig_get_dpi_scale_t get {};
+    initialize_dpi_header(get.header, *target, kDisplayConfigGetDpiScale, sizeof(get));
+    result.status = DisplayConfigGetDeviceInfo(&get.header);
+    if (result.status != ERROR_SUCCESS) {
+      return result;
+    }
+    result.queried = true;
+
+    const auto recommended_index = -static_cast<std::int64_t>(get.min_scale_relative);
+    const auto current_index = recommended_index + get.current_scale_relative;
+    const auto recommended = scale_index(recommended_index);
+    const auto current = scale_index(current_index);
+    if (!recommended) {
+      BOOST_LOG(warning) << "Virtual display scale: invalid Windows DPI range (min="
+                         << get.min_scale_relative << ", current=" << get.current_scale_relative
+                         << ", max=" << get.max_scale_relative << ").";
+      result.status = ERROR_INVALID_DATA;
+      return result;
+    }
+    result.recommended_percent = kWindowsScalePercentages[*recommended];
+    // Newly created displays can report an unknown current DPI (1234568).
+    // Only the recommendation is needed to calculate the write; leave the
+    // previous value unknown and apply the requested scale on this session.
+    if (current) {
+      result.previous_percent = kWindowsScalePercentages[*current];
+      result.current_percent = result.previous_percent;
+    }
+
+    const auto desired_relative = desired_index - recommended_index;
+    if (desired_relative < get.min_scale_relative || desired_relative > get.max_scale_relative) {
+      result.status = ERROR_NOT_SUPPORTED;
+      return result;
+    }
+    if (current && current_index == desired_index) {
+      result.applied = true;
+      result.status = ERROR_SUCCESS;
+      return result;
+    }
+
+    sunshine_displayconfig_set_dpi_scale_t set {};
+    initialize_dpi_header(set.header, *target, kDisplayConfigSetDpiScale, sizeof(set));
+    set.scale_relative = static_cast<std::int32_t>(desired_relative);
+    result.status = DisplayConfigSetDeviceInfo(&set.header);
+    if (result.status != ERROR_SUCCESS) {
+      return result;
+    }
+
+    result.applied = true;
+    result.current_percent = scale_percent;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      Sleep(50);
+      get = {};
+      initialize_dpi_header(get.header, *target, kDisplayConfigGetDpiScale, sizeof(get));
+      if (DisplayConfigGetDeviceInfo(&get.header) != ERROR_SUCCESS) {
+        continue;
+      }
+      const auto verified_index = scale_index(-static_cast<std::int64_t>(get.min_scale_relative) + get.current_scale_relative);
+      if (verified_index) {
+        result.current_percent = kWindowsScalePercentages[*verified_index];
+      }
+      if (result.current_percent == scale_percent) {
+        break;
+      }
+    }
+    return result;
+  }
+
+  std::optional<std::uint32_t> hdr_profile_peak_luminance_nits(const std::string_view selection) {
+    const auto profile_path = hdr_profile_path(selection);
+    if (!profile_path) {
+      return std::nullopt;
+    }
+
+    std::ifstream input(*profile_path, std::ios::binary | std::ios::ate);
+    if (!input) {
+      return std::nullopt;
+    }
+    const auto end = input.tellg();
+    constexpr std::streamoff kMaxProfileBytes = 32 * 1024 * 1024;
+    if (end < 132 || end > kMaxProfileBytes) {
+      return std::nullopt;
+    }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(end));
+    input.seekg(0, std::ios::beg);
+    if (!input.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+      return std::nullopt;
+    }
+
+    const auto tag_count = read_be_u32(bytes, 128);
+    if (tag_count > (bytes.size() - 132) / 12) {
+      return std::nullopt;
+    }
+    for (std::uint32_t index = 0; index < tag_count; ++index) {
+      const auto entry = static_cast<std::size_t>(132 + index * 12);
+      if (bytes[entry] != 'M' || bytes[entry + 1] != 'H' || bytes[entry + 2] != 'C' || bytes[entry + 3] != '2') {
+        continue;
+      }
+      const auto tag_offset = static_cast<std::size_t>(read_be_u32(bytes, entry + 4));
+      const auto tag_size = static_cast<std::size_t>(read_be_u32(bytes, entry + 8));
+      if (tag_size < 20 || tag_offset > bytes.size() || tag_size > bytes.size() - tag_offset) {
+        return std::nullopt;
+      }
+      if (bytes[tag_offset] != 'M' || bytes[tag_offset + 1] != 'H' ||
+          bytes[tag_offset + 2] != 'C' || bytes[tag_offset + 3] != '2') {
+        return std::nullopt;
+      }
+
+      const auto peak_raw = read_be_u32(bytes, tag_offset + 16);
+      std::int32_t peak_fixed = 0;
+      std::memcpy(&peak_fixed, &peak_raw, sizeof(peak_fixed));
+      const auto peak_nits = static_cast<double>(peak_fixed) / 65536.0;
+      if (!std::isfinite(peak_nits) || peak_nits <= 0.0 || peak_nits > 100000.0) {
+        return std::nullopt;
+      }
+      return static_cast<std::uint32_t>(std::lround(peak_nits));
+    }
+    return std::nullopt;
+  }
+}
+
+namespace VDISPLAY_SUNSHINE {
+  std::optional<std::shared_ptr<void>> retain_borrow_native_resources();
+  bool supportsRequestedResolutionCatalog();
+  bool hasOwnedVirtualDisplays();
+  bool allowsSharedCatalogCapture();
+  std::optional<bool> virtualDisplayCatalogMatches(const GUID &guid, uint32_t width, uint32_t height, bool requested_only);
+  using VDISPLAY::DRIVER_STATUS;
+  using VDISPLAY::TrackedDisplayCleanupTarget;
+  using VDISPLAY::VirtualDisplayCreationResult;
+  using VDISPLAY::VirtualDisplayInfo;
+  using VDISPLAY::VirtualDisplayRecoveryParams;
+  using VDISPLAY::ensure_display_result;
+
+  void closeVDisplayDevice();
+  DRIVER_STATUS openVDisplayDevice();
+  bool ensure_driver_is_ready();
+  bool startPingThread(std::function<void()> failCb);
+  void setWatchdogFeedingEnabled(bool enable);
+  bool renderAdapterRequestProvenanceMatches(
+    const GUID &guid,
+    const LUID &requested_luid,
+    std::string_view context
+  );
+  bool setRenderAdapterByLuid(const LUID &adapter_luid, const std::wstring &adapter_name, std::uint64_t dedicated_video_memory, std::uint64_t shared_system_memory);
+  bool setRenderAdapterByName(const std::wstring &adapterName);
+  bool setRenderAdapterWithMostDedicatedMemory();
+  void ensureVirtualDisplayRegistryDefaults();
+  std::optional<VirtualDisplayCreationResult> createVirtualDisplay(
+    const char *s_client_uid,
+    const char *s_client_name,
+    const char *s_hdr_profile,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    const GUID &guid,
+    uint32_t base_fps_millihz,
+    bool framegen_refresh_active,
+    int framegen_refresh_multiplier,
+    std::optional<bool> hdr_requested,
+    bool allow_pending_enumeration,
+    bool replace_existing,
+    bool preserve_peer_displays,
+    bool requested_resolution_only
+  );
+  void applyHdrProfileToOutput(const char *s_client_name, const char *s_hdr_profile, const char *s_device_id);
+  void restorePhysicalHdrProfiles();
+  bool removeVirtualDisplay(const GUID &guid);
+  bool removeAllVirtualDisplays();
+  void schedule_virtual_display_recovery_monitor(const VirtualDisplayRecoveryParams &params);
+  void cancel_virtual_display_recovery_monitor(const GUID &guid);
+  void cancel_all_virtual_display_recovery_monitors();
+  void request_virtual_display_recovery_shutdown();
+  void join_virtual_display_recovery_monitors();
+  bool is_virtual_display_guid_tracked(const GUID &guid);
+  std::vector<TrackedDisplayCleanupTarget> tracked_display_cleanup_targets();
+  bool tracked_display_cleanup_target_matches(
+    const std::array<std::uint8_t, 16> &guid_bytes,
+    const std::string &device_id);
+  bool remove_tracked_display_cleanup_target(const TrackedDisplayCleanupTarget &target);
+  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier);
+  std::optional<std::string> resolveVirtualDisplayDeviceId(const std::wstring &display_name);
+  std::optional<std::string> resolveVirtualDisplayDeviceIdForClient(const std::string &client_name);
+  std::optional<std::string> resolveActiveVirtualDisplayDeviceId(const std::string &preferred_output_identifier, const std::string &client_name, bool allow_any_fallback);
+  std::optional<std::string> resolveActiveVirtualDisplayDeviceIdForStableId(
+    const std::string &stable_id,
+    const std::string &preferred_output_identifier,
+    const std::string &client_name,
+    bool allow_any_fallback
+  );
+  std::optional<std::string> resolveAnyVirtualDisplayDeviceId();
+  bool is_virtual_display_output(const std::string &output_identifier);
+  bool driver_supports_frame_push_capture();
+  std::optional<VDISPLAY::FramePushTarget> frame_push_target_for_output(const std::string &output_identifier);
+  bool is_virtual_display_selection(const std::string &output_identifier);
+  uint64_t client_uuid_to_virtual_display_id(const GUID &client_guid);
+  uuid_util::uuid_t virtualDisplayUuidFromStableId(const std::string &stable_id);
+  GUID sharedVirtualDisplayGuid();
+  bool is_sunshine_virtual_display_identity(const std::string &device_path, const std::string &friendly_name, const std::string &edid_manufacturer_id, const std::string &edid_product_code);
+  bool isVirtualDisplayDriverInstalled();
+  std::vector<VirtualDisplayInfo> enumerateVirtualDisplays();
+  uuid_util::uuid_t persistentVirtualDisplayUuid();
+  bool has_active_physical_display();
+  bool should_auto_enable_virtual_display();
+  ensure_display_result ensure_display(const std::optional<LUID> &required_adapter_luid);
+  void cleanup_ensure_display(const ensure_display_result &result);
+  bool has_retained_ensure_display();
+  void cleanup_retained_ensure_display();
+}  // namespace VDISPLAY_SUNSHINE
+
+namespace VDISPLAY_SUDOVDA {
+  std::optional<std::shared_ptr<void>> retain_borrow_native_resources();
+  using VDISPLAY::DRIVER_STATUS;
+  using VDISPLAY::VirtualDisplayCreationResult;
+  using VDISPLAY::VirtualDisplayInfo;
+  using VDISPLAY::VirtualDisplayRecoveryParams;
+  using VDISPLAY::ensure_display_result;
+  using VDISPLAY::TrackedDisplayCleanupTarget;
+
+  void closeVDisplayDevice();
+  DRIVER_STATUS openVDisplayDevice();
+  bool ensure_driver_is_ready();
+  bool startPingThread(std::function<void()> failCb);
+  void setWatchdogFeedingEnabled(bool enable);
+  bool renderAdapterRequestProvenanceMatches(
+    const GUID &guid,
+    const LUID &requested_luid,
+    std::string_view context
+  );
+  bool setRenderAdapterByLuid(const LUID &adapter_luid, const std::wstring &adapter_name, std::uint64_t dedicated_video_memory, std::uint64_t shared_system_memory);
+  bool setRenderAdapterByName(const std::wstring &adapterName);
+  bool setRenderAdapterWithMostDedicatedMemory();
+  void ensureVirtualDisplayRegistryDefaults();
+  std::optional<VirtualDisplayCreationResult> createVirtualDisplay(
+    const char *s_client_uid,
+    const char *s_client_name,
+    const char *s_hdr_profile,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    const GUID &guid,
+    uint32_t base_fps_millihz,
+    bool framegen_refresh_active,
+    int framegen_refresh_multiplier,
+    std::optional<bool> hdr_requested,
+    bool allow_pending_enumeration,
+    bool replace_existing,
+    bool preserve_peer_displays
+  );
+  void applyHdrProfileToOutput(const char *s_client_name, const char *s_hdr_profile, const char *s_device_id);
+  void restorePhysicalHdrProfiles();
+  bool removeVirtualDisplay(const GUID &guid);
+  bool removeAllVirtualDisplays();
+  void schedule_virtual_display_recovery_monitor(const VirtualDisplayRecoveryParams &params);
+  void cancel_virtual_display_recovery_monitor(const GUID &guid);
+  void cancel_all_virtual_display_recovery_monitors();
+  void request_virtual_display_recovery_shutdown();
+  void join_virtual_display_recovery_monitors();
+  bool is_virtual_display_guid_tracked(const GUID &guid);
+  std::vector<TrackedDisplayCleanupTarget> tracked_display_cleanup_targets();
+  bool tracked_display_cleanup_target_matches(
+    const std::array<std::uint8_t, 16> &guid_bytes,
+    const std::string &device_id);
+  bool remove_tracked_display_cleanup_target(const TrackedDisplayCleanupTarget &target);
+  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier);
+  std::optional<std::string> resolveVirtualDisplayDeviceId(const std::wstring &display_name);
+  std::optional<std::string> resolveVirtualDisplayDeviceIdForClient(const std::string &client_name);
+  std::optional<std::string> resolveActiveVirtualDisplayDeviceId(const std::string &preferred_output_identifier, const std::string &client_name, bool allow_any_fallback);
+  std::optional<std::string> resolveActiveVirtualDisplayDeviceIdForStableId(
+    const std::string &stable_id,
+    const std::string &preferred_output_identifier,
+    const std::string &client_name,
+    bool allow_any_fallback
+  );
+  std::optional<std::string> resolveAnyVirtualDisplayDeviceId();
+  bool is_virtual_display_output(const std::string &output_identifier);
+  bool is_virtual_display_selection(const std::string &output_identifier);
+  uint64_t client_uuid_to_vdd_display_id(const GUID &client_guid);
+  GUID sharedVirtualDisplayGuid();
+  bool isSudaVDADriverInstalled();
+  std::vector<VirtualDisplayInfo> enumerateSudaVDADisplays();
+  uuid_util::uuid_t persistentVirtualDisplayUuid();
+  bool has_active_physical_display();
+  bool should_auto_enable_virtual_display();
+  ensure_display_result ensure_display(const std::optional<LUID> &required_adapter_luid);
+  void cleanup_ensure_display(const ensure_display_result &result);
+  bool has_retained_ensure_display();
+  void cleanup_retained_ensure_display();
+}  // namespace VDISPLAY_SUDOVDA
 
 namespace {
-	using guard_clock = removal_guard_t::clock;
-
-	struct display_record_t {
-		removal_guard_t guard;
-		VIRTUAL_DISPLAY_ADD_OUT target {};
-	};
-
-	using display_key_t = std::array<uint8_t, sizeof(GUID)>;
-
-	// Serialises everything that talks to the driver or changes the display configuration, so
-	// a display can never be removed while another thread is reconfiguring it.
-	std::recursive_mutex driver_mutex;
-	std::map<display_key_t, display_record_t> displays;
-	std::atomic<guard_clock::rep> last_display_change {0};
-
-	display_key_t displayKey(const GUID& guid) {
-		display_key_t key;
-		std::memcpy(key.data(), &guid, sizeof(GUID));
-		return key;
-	}
-
-	guard_clock::time_point lastDisplayChange() {
-		return guard_clock::time_point {guard_clock::duration {last_display_change.load()}};
-	}
-
-	void noteDisplayChange() {
-		last_display_change.store(guard_clock::now().time_since_epoch().count());
-	}
-
-	// Defined further down, next to the rest of the driver state
-	void noteDriverReady();
-
-	// Held while the display configuration is being changed.
-	class display_change_scope_t {
-	public:
-		display_change_scope_t():
-				lock {driver_mutex} {}
-
-		~display_change_scope_t() {
-			noteDisplayChange();
-			noteDriverReady();
-		}
-
-	private:
-		std::lock_guard<std::recursive_mutex> lock;
-	};
-}
-
-// START ISOLATED DISPLAY DECLARATIONS
-struct positionwidthheight;
-struct coordinates;
-struct coordinatesdifferences;
-struct coordinates
-{
-	int x;
-	int y;
-};
-
-struct positionwidthheight
-{
-	struct coordinates position;
-	int width;
-	int height;
-	int modeindex;
-};
-
-struct coordinatesdifferences
-{
-	struct coordinates left;
-	struct coordinates right;
-	struct coordinates Difference;
-	struct coordinates AbsDifference;
-
-};
-
-std::vector <std::wstring> matchDisplay(std::wstring sMatch);
-std::vector< struct positionwidthheight*>rearrangeVirtualDisplayForLowerRight(std::vector< struct positionwidthheight*> displays);
-std::string printAllDisplays(std::vector< struct positionwidthheight*> displays);
-std::vector < struct coordinates > moveToBeConnected(std::vector < struct coordinates > unknown, std::vector< struct coordinates> connected);
-
-// END ISOLATED DISPLAY DECLARATIONS
-
-LONG getDeviceSettings(const wchar_t* deviceName, DEVMODEW& devMode) {
-	devMode.dmSize = sizeof(DEVMODEW);
-	return EnumDisplaySettingsW(deviceName, ENUM_CURRENT_SETTINGS, &devMode);
-}
-
-LONG changeDisplaySettings2(const wchar_t* deviceName, int width, int height, int refresh_rate, bool bApplyIsolated) {
-	display_change_scope_t change_scope;
-
-	UINT32 pathCount = 0;
-	UINT32 modeCount = 0;
-	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount)) {
-		wprintf(L"[SUDOVDA] Failed to query display configuration size.\n");
-		return ERROR_INVALID_PARAMETER;
-	}
-
-	std::vector<DISPLAYCONFIG_PATH_INFO> pathArray(pathCount);
-	std::vector<DISPLAYCONFIG_MODE_INFO> modeArray(modeCount);
-	std::vector<struct positionwidthheight *> displayArray;
-	struct positionwidthheight *pCurrentElement;
-
-	if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, pathArray.data(), &modeCount, modeArray.data(), nullptr) != ERROR_SUCCESS) {
-		wprintf(L"[SUDOVDA] Failed to query display configuration.\n");
-		return ERROR_INVALID_PARAMETER;
-	}
-
-	bool bAtVirtualDisplay;
-	bool bVirtualDisplayAlreadyAdded = false;
-	std::string sDisplayOutput;
-
-	if (bApplyIsolated == true)
-	{
-		for (UINT32 i = 0; i < pathCount; i++) {
-			DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
-			sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-			sourceName.header.size = sizeof(sourceName);
-			sourceName.header.adapterId = pathArray[i].sourceInfo.adapterId;
-			sourceName.header.id = pathArray[i].sourceInfo.id;
-			bAtVirtualDisplay = false;
-
-			if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) {
-				continue;
-			}
-
-			auto* sourceInfo = &pathArray[i].sourceInfo;
-			auto* targetInfo = &pathArray[i].targetInfo;
-
-			if (std::wstring_view(sourceName.viewGdiDeviceName) == std::wstring_view(deviceName))
-			{
-				bAtVirtualDisplay = true;
-			}
-
-			if ( true ) {
-				for (UINT32 j = 0; j < modeCount; j++) {
-					if (
-						modeArray[j].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
-						modeArray[j].adapterId.HighPart == sourceInfo->adapterId.HighPart &&
-						modeArray[j].adapterId.LowPart == sourceInfo->adapterId.LowPart &&
-						modeArray[j].id == sourceInfo->id
-						) {
-						auto* sourceMode = &modeArray[j].sourceMode;
-
-						wprintf(L"[SUDOVDA] Current mode found: [%dx%dx%d]\n", sourceMode->width, sourceMode->height, targetInfo->refreshRate);
-
-						pCurrentElement = new (struct positionwidthheight);
-
-						pCurrentElement->position.x = modeArray[j].sourceMode.position.x;
-						pCurrentElement->position.y = modeArray[j].sourceMode.position.y;
-						pCurrentElement->height = modeArray[j].sourceMode.height;
-						pCurrentElement->width = modeArray[j].sourceMode.width;
-						pCurrentElement->modeindex = j;
-
-						// This is the virtual display - insert at the front of the vector
-						if (bAtVirtualDisplay == true && bVirtualDisplayAlreadyAdded == false)
-						{
-							displayArray.insert( displayArray.begin()+0, pCurrentElement);
-							bVirtualDisplayAlreadyAdded = true;
-						} else 	{
-							displayArray.push_back(pCurrentElement);
-						}
-					}
-				}
-			}
-		}
-
-		sDisplayOutput = "";
-		sDisplayOutput += "Before: \n";
-		sDisplayOutput += printAllDisplays(displayArray);
-
-		displayArray = rearrangeVirtualDisplayForLowerRight(displayArray);
-
-		sDisplayOutput += "";
-		sDisplayOutput += "After: \n";
-		sDisplayOutput += printAllDisplays(displayArray);
-
-		int iIndex;
-		int xdifference, ydifference = 0;
-		for (iIndex = 0; iIndex < displayArray.size(); iIndex += 1)
-		{
-
-			// Find the primary display and get the offset to apply to all of the displays to keep the same primary
-			if( modeArray[(displayArray[iIndex]->modeindex)].sourceMode.position.x == 0 &&
-			    modeArray[(displayArray[iIndex]->modeindex)].sourceMode.position.y == 0 )
-				{
-					xdifference = (displayArray[iIndex]->position.x) * -1;
-					ydifference = (displayArray[iIndex]->position.y) * -1;
-					break;
-				}
-		}
-
-		// Set all of the OS Displays to their new locations; Do not change the primary
-		// Update the real vector for the system call
-		for (iIndex = 0; iIndex < displayArray.size(); iIndex += 1)
-		{
-			modeArray[(displayArray[iIndex]->modeindex)].sourceMode.position.x = displayArray[iIndex]->position.x + xdifference;
-			modeArray[(displayArray[iIndex]->modeindex)].sourceMode.position.y = displayArray[iIndex]->position.y + ydifference;
-			modeArray[(displayArray[iIndex]->modeindex)].sourceMode.height = displayArray[iIndex]->height;
-			modeArray[(displayArray[iIndex]->modeindex)].sourceMode.width = displayArray[iIndex]->width;
-		}
-
-		// Apply the changes only if the virtual display was found
-		if( bVirtualDisplayAlreadyAdded == true ) {
-			LONG status = SetDisplayConfig(
-				pathCount,
-				pathArray.data(),
-				modeCount,
-				modeArray.data(),
-				SDC_APPLY
-				| SDC_USE_SUPPLIED_DISPLAY_CONFIG
-				| SDC_SAVE_TO_DATABASE
-			);
-			if (status != ERROR_SUCCESS) {
-				wprintf(L"[SUDOVDA] Failed to apply display settings.\n");
-			} else {
-				wprintf(L"[SUDOVDA] Display settings updated successfully.\n");
-			}
-		}
-		for (iIndex = 0; iIndex < displayArray.size(); iIndex += 1)
-		{
-			if (displayArray[iIndex] != nullptr)
-			{
-				delete displayArray[iIndex];
-			}
-			displayArray.clear();
-		}
-	}
-
-	// After performing the isolated display movements, do the regular movements
-	for (UINT32 i = 0; i < pathCount; i++) {
-		DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
-		sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-		sourceName.header.size = sizeof(sourceName);
-		sourceName.header.adapterId = pathArray[i].sourceInfo.adapterId;
-		sourceName.header.id = pathArray[i].sourceInfo.id;
-
-		if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) {
-			continue;
-		}
-
-		auto* sourceInfo = &pathArray[i].sourceInfo;
-		auto* targetInfo = &pathArray[i].targetInfo;
-
-		if (std::wstring_view(sourceName.viewGdiDeviceName) == std::wstring_view(deviceName)) {
-			wprintf(L"[SUDOVDA] Display found: %ls\n", deviceName);
-			for (UINT32 j = 0; j < modeCount; j++) {
-				if (
-					modeArray[j].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
-					modeArray[j].adapterId.HighPart == sourceInfo->adapterId.HighPart &&
-					modeArray[j].adapterId.LowPart == sourceInfo->adapterId.LowPart &&
-					modeArray[j].id == sourceInfo->id
-				) {
-					auto* sourceMode = &modeArray[j].sourceMode;
-
-					wprintf(L"[SUDOVDA] Current mode found: [%dx%dx%d]\n", sourceMode->width, sourceMode->height, targetInfo->refreshRate);
-
-					sourceMode->width = width;
-					sourceMode->height = height;
-
-					targetInfo->refreshRate = {(UINT32)refresh_rate, 1000};
-
-					// Apply the changes
-					LONG status = SetDisplayConfig(
-						pathCount,
-						pathArray.data(),
-						modeCount,
-						modeArray.data(),
-						SDC_APPLY
-						| SDC_USE_SUPPLIED_DISPLAY_CONFIG
-						| SDC_SAVE_TO_DATABASE
-					);
-					if (status != ERROR_SUCCESS) {
-						wprintf(L"[SUDOVDA] Failed to apply display settings.\n");
-					} else {
-						wprintf(L"[SUDOVDA] Display settings updated successfully.\n");
-					}
-
-					return status;
-				}
-			}
-
-			wprintf(L"[SUDOVDA] Mode [%dx%dx%d] not found for display: %ls\n", width, height, refresh_rate, deviceName);
-			return ERROR_INVALID_PARAMETER;
-		}
-	}
-
-	wprintf(L"[SUDOVDA] Display not found: %ls\n", deviceName);
-	return ERROR_DEVICE_NOT_CONNECTED;
-}
-
-LONG changeDisplaySettings(const wchar_t* deviceName, int width, int height, int refresh_rate) {
-	display_change_scope_t change_scope;
-
-	DEVMODEW devMode = {};
-	devMode.dmSize = sizeof(devMode);
-
-	// Old method to set at least baseline refresh rate
-	if (EnumDisplaySettingsW(deviceName, ENUM_CURRENT_SETTINGS, &devMode)) {
-		DWORD targetRefreshRate = refresh_rate / 1000;
-		DWORD altRefreshRate = targetRefreshRate;
-
-		if (refresh_rate % 1000) {
-			if (refresh_rate % 1000 >= 900) {
-				targetRefreshRate += 1;
-			} else {
-				altRefreshRate += 1;
-			}
-		} else {
-			altRefreshRate -= 1;
-		}
-
-		wprintf(L"[SUDOVDA] Applying baseline display mode [%dx%dx%d] for %ls.\n", width, height, targetRefreshRate, deviceName);
-
-		devMode.dmPelsWidth = width;
-		devMode.dmPelsHeight = height;
-		devMode.dmDisplayFrequency = targetRefreshRate;
-		devMode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-
-		auto res = ChangeDisplaySettingsExW(deviceName, &devMode, NULL, CDS_UPDATEREGISTRY, NULL);
-
-		if (res != ERROR_SUCCESS) {
-			wprintf(L"[SUDOVDA] Failed to apply baseline display mode, trying alt mode: [%dx%dx%d].\n", width, height, altRefreshRate);
-			devMode.dmDisplayFrequency = altRefreshRate;
-			res = ChangeDisplaySettingsExW(deviceName, &devMode, NULL, CDS_UPDATEREGISTRY, NULL);
-			if (res != ERROR_SUCCESS) {
-				wprintf(L"[SUDOVDA] Failed to apply alt baseline display mode.\n");
-			}
-		}
-
-		if (res == ERROR_SUCCESS) {
-			wprintf(L"[SUDOVDA] Baseline display mode applied successfully.");
-		}
-	}
-
-	// Use new method to set refresh rate if fine tuned
-	return changeDisplaySettings2(deviceName, width, height, refresh_rate);
-}
-
-
-std::wstring getPrimaryDisplay() {
-	DISPLAY_DEVICEW displayDevice;
-	displayDevice.cb = sizeof(DISPLAY_DEVICE);
-
-	std::wstring primaryDeviceName;
-
-	int deviceIndex = 0;
-	while (EnumDisplayDevicesW(NULL, deviceIndex, &displayDevice, 0)) {
-		if (displayDevice.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) {
-			primaryDeviceName = displayDevice.DeviceName;
-			break;
-		}
-		deviceIndex++;
-	}
-
-	return primaryDeviceName;
-}
-
-bool setPrimaryDisplay(const wchar_t* primaryDeviceName) {
-	display_change_scope_t change_scope;
-
-	DEVMODEW primaryDevMode{};
-	if (!getDeviceSettings(primaryDeviceName, primaryDevMode)) {
-		return false;
-	};
-
-	int offset_x = primaryDevMode.dmPosition.x;
-	int offset_y = primaryDevMode.dmPosition.y;
-
-	LONG result;
-
-	DISPLAY_DEVICEW displayDevice;
-	displayDevice.cb = sizeof(DISPLAY_DEVICEA);
-	int device_index = 0;
-
-	while (EnumDisplayDevicesW(NULL, device_index, &displayDevice, 0)) {
-		device_index++;
-		if (!(displayDevice.StateFlags & DISPLAY_DEVICE_ACTIVE)) {
-			continue;
-		}
-
-		DEVMODEW devMode{};
-		if (getDeviceSettings(displayDevice.DeviceName, devMode)) {
-			devMode.dmPosition.x -= offset_x;
-			devMode.dmPosition.y -= offset_y;
-			devMode.dmFields = DM_POSITION;
-
-			result = ChangeDisplaySettingsExW(displayDevice.DeviceName, &devMode, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
-			if (result != DISP_CHANGE_SUCCESSFUL) {
-				wprintf(L"[SUDOVDA] Changing config for display %ls failed!\n\n", displayDevice.DeviceName);
-				return false;
-			}
-		}
-	}
-
-	// Update primary device's config to ensure it's primary
-	primaryDevMode.dmPosition.x = 0;
-	primaryDevMode.dmPosition.y = 0;
-	primaryDevMode.dmFields = DM_POSITION;
-	result = ChangeDisplaySettingsExW(primaryDeviceName, &primaryDevMode, NULL, CDS_UPDATEREGISTRY | CDS_NORESET | CDS_SET_PRIMARY, NULL);
-	if (result != DISP_CHANGE_SUCCESSFUL) {
-		wprintf(L"[SUDOVDA] Changing config for primary display %ls failed!\n\n", primaryDeviceName);
-		return false;
-	}
-
-	wprintf(L"[SUDOVDA] Applying primary display %ls ...\n\n", primaryDeviceName);
-
-	result = ChangeDisplaySettingsExW(NULL, NULL, NULL, 0, NULL);
-	if (result != DISP_CHANGE_SUCCESSFUL) {
-		wprintf(L"[SUDOVDA] Applying display coinfig failed!\n\n");
-		return false;
-	}
-
-	return true;
-}
-
-bool findDisplayIds(const wchar_t* displayName, LUID& adapterId, uint32_t& targetId) {
-	UINT32 pathCount;
-	UINT32 modeCount;
-	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount)) {
-		return false;
-	}
-
-	std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-	std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-	if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr)) {
-		return false;
-	}
-
-	auto path = std::find_if(paths.begin(), paths.end(), [&displayName](DISPLAYCONFIG_PATH_INFO _path) {
-		DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo = _path.sourceInfo;
-
-		DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
-		sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-		sourceName.header.size = sizeof(sourceName);
-		sourceName.header.adapterId = sourceInfo.adapterId;
-		sourceName.header.id = sourceInfo.id;
-
-		if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) {
-			return false;
-		}
-
-		return std::wstring_view(displayName) == sourceName.viewGdiDeviceName;
-	});
-
-	if (path == paths.end()) {
-		return false;
-	}
-
-	adapterId = path->sourceInfo.adapterId;
-	targetId = path->targetInfo.id;
-
-	return true;
-}
-
-bool getDisplayHDR(const LUID& adapterLuid, const wchar_t* displayName) {
-	Microsoft::WRL::ComPtr<IDXGIFactory1> dxgiFactory;
-	HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&dxgiFactory));
-	if (FAILED(hr)) {
-		wprintf(L"[SUDOVDA] CreateDXGIFactory1 failed in getDisplayHDR! hr=0x%lx\n", hr);
-		return false;
-	}
-
-	for (UINT adapterIdx = 0; ; ++adapterIdx) {
-		Microsoft::WRL::ComPtr<IDXGIAdapter1> currentAdapter;
-		hr = dxgiFactory->EnumAdapters1(adapterIdx, currentAdapter.ReleaseAndGetAddressOf());
-
-		if (hr == DXGI_ERROR_NOT_FOUND) {
-			break; // No more adapters
-		}
-		if (FAILED(hr)) {
-			wprintf(L"[SUDOVDA] EnumAdapters1 failed for index %u in getDisplayHDR! hr=0x%lx\n", adapterIdx, hr);
-			break;
-		}
-
-		DXGI_ADAPTER_DESC1 adapterDesc;
-		hr = currentAdapter->GetDesc1(&adapterDesc);
-		if (FAILED(hr)) {
-			wprintf(L"[SUDOVDA] GetDesc1 (Adapter) failed for index %u in getDisplayHDR! hr=0x%lx\n", adapterIdx, hr);
-			continue;
-		}
-
-		if (adapterDesc.AdapterLuid.LowPart == adapterLuid.LowPart &&
-			adapterDesc.AdapterLuid.HighPart == adapterLuid.HighPart) {
-
-			std::wstring_view displayName_view{displayName};
-
-			// Adapter found. Now iterate its outputs and match against targetGdiDeviceName.
-			for (UINT outputIdx = 0; ; ++outputIdx) {
-				Microsoft::WRL::ComPtr<IDXGIOutput> dxgiOutput;
-				hr = currentAdapter->EnumOutputs(outputIdx, dxgiOutput.ReleaseAndGetAddressOf());
-
-				if (hr == DXGI_ERROR_NOT_FOUND) {
-					wprintf(L"[SUDOVDA] No more DXGI outputs on matched adapter for GDI name %ls.\n", displayName);
-					break; // No more outputs on this adapter
-				}
-				if (FAILED(hr) || !dxgiOutput) {
-					continue; // Error, try next output
-				}
-
-				DXGI_OUTPUT_DESC dxgiOutputDesc;
-				hr = dxgiOutput->GetDesc(&dxgiOutputDesc);
-				if (FAILED(hr)) {
-					continue;
-				}
-
-				MONITORINFOEXW monitorInfoEx = {};
-				monitorInfoEx.cbSize = sizeof(MONITORINFOEXW);
-				if (GetMonitorInfoW(dxgiOutputDesc.Monitor, &monitorInfoEx)) {
-					if (displayName_view == monitorInfoEx.szDevice) {
-						// This is the correct output!
-						wprintf(L"[SUDOVDA] Matched DXGI output GDI name: %ls\n", monitorInfoEx.szDevice);
-						Microsoft::WRL::ComPtr<IDXGIOutput6> dxgiOutput6;
-						hr = dxgiOutput.As(&dxgiOutput6);
-
-						if (SUCCEEDED(hr) && dxgiOutput6) {
-							DXGI_OUTPUT_DESC1 outputDesc1;
-							hr = dxgiOutput6->GetDesc1(&outputDesc1);
-							if (SUCCEEDED(hr)) {
-								if (outputDesc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-									return true; // HDR Active
-								}
-							} else {
-								wprintf(L"[SUDOVDA] GetDesc1 (Output) failed for %ls. hr=0x%lx\n", monitorInfoEx.szDevice, hr);
-							}
-						} else {
-							wprintf(L"[SUDOVDA] QueryInterface for IDXGIOutput6 failed for %ls. hr=0x%lx. HDR check method not available or output not capable.\n", monitorInfoEx.szDevice, hr);
-						}
-						// Matched the output, checked HDR (it was false or error). This is the only output we care about for this adapter.
-						return false; // Return false as HDR not active or error for this specific display
-					}
-				} else {
-					DWORD lastError = GetLastError();
-					wprintf(L"[SUDOVDA] GetMonitorInfoW failed for HMONITOR 0x%p from DXGI output %ls. Error: %lu\n", dxgiOutputDesc.Monitor, dxgiOutputDesc.DeviceName, lastError);
-				}
-			} // end output enumeration loop for the matched adapter
-
-			// If output loop completes, the targetGdiDeviceName was not found among this adapter's DXGI outputs.
-			wprintf(L"[SUDOVDA] Target GDI name %ls not found among DXGI outputs of the matched adapter.\n", displayName);
-			return false;
-		}
-	} // end adapter enumeration loop
-
-	// If adapter loop completes without finding the adapterLuidFromCaller
-	wprintf(L"[SUDOVDA] Target adapter LUID {%lx-%lx} not found via DXGI.\n", adapterLuid.HighPart, adapterLuid.LowPart);
-	return false;
-}
-
-bool setDisplayHDR(const LUID& adapterId, const uint32_t& targetId, bool enableAdvancedColor) {
-	display_change_scope_t change_scope;
-
-	DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE setHdrInfo = {};
-	setHdrInfo.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
-	setHdrInfo.header.size = sizeof(setHdrInfo);
-	setHdrInfo.header.adapterId = adapterId;
-	setHdrInfo.header.id = targetId;
-	setHdrInfo.enableAdvancedColor = enableAdvancedColor;
-
-	return DisplayConfigSetDeviceInfo(&setHdrInfo.header) == ERROR_SUCCESS;
-}
-
-bool getDisplayHDRByName(const wchar_t* displayName) {
-	LUID adapterId;
-	uint32_t targetId;
-
-	if (!findDisplayIds(displayName, adapterId, targetId)) {
-		wprintf(L"[SUDOVDA] Failed to find display IDs for %ls!\n", displayName);
-		return false;
-	}
-
-	return getDisplayHDR(adapterId, displayName);
-}
-
-bool setDisplayHDRByName(const wchar_t* displayName, bool enableAdvancedColor) {
-	LUID adapterId;
-	uint32_t targetId;
-
-	if (!findDisplayIds(displayName, adapterId, targetId)) {
-		return false;
-	}
-
-	return setDisplayHDR(adapterId, targetId, enableAdvancedColor);
-}
-
-bool driver_device_t::running() const {
-	return installed && (status & DN_STARTED) && !(status & DN_HAS_PROBLEM);
-}
-
-removal_guard_t::clock::time_point earliestSafeRemoval(const removal_guard_t& guard) {
-	// Changing the mode or HDR state replaces the swap chain
-	const auto after_change = guard.last_change + removal_change_settle;
-
-	if (!guard.active_since) {
-		// The display is not part of the desktop, so there is no swap chain yet. Windows may still
-		// be busy activating it, which is when the driver would start setting one up.
-		return std::max(guard.created + removal_inactive_max_wait, after_change);
-	}
-
-	auto earliest = *guard.active_since + removal_active_settle;
-
-	// The first swap chain after the driver (re)started takes much longer than the later ones
-	earliest = std::max(
-		earliest,
-		guard.driver_ready_since ? *guard.driver_ready_since + removal_driver_ready_settle : *guard.active_since + removal_driver_ready_max_wait
-	);
-
-	return std::max(earliest, after_change);
-}
-
-namespace {
-	// SudoVDA does not tell its clients when a swap chain is in place. The only trace it leaves is a
-	// named event it creates at the end of its swap chain callback (meant for cursor updates and never
-	// closed), so the event exists from the first completed setup until the driver host process ends.
-	// Only its existence matters here, access to it is not needed.
-	constexpr wchar_t DRIVER_READY_MARKER[] = L"Global\\arbitraryMouseEventName";
-
-	// Set when a driver never showed the marker for a display that was in use the whole time.
-	// Guarded by driver_mutex.
-	bool driver_ready_marker_missing = false;
-	// When the marker was first seen since the driver was opened. Guarded by driver_mutex.
-	std::optional<guard_clock::time_point> driver_ready_seen;
-
-	bool isDriverSwapChainReady() {
-		if (driver_ready_marker_missing) {
-			return true;
-		}
-
-		const HANDLE marker = OpenEventW(SYNCHRONIZE, FALSE, DRIVER_READY_MARKER);
-		if (marker) {
-			CloseHandle(marker);
-			return true;
-		}
-
-		return GetLastError() == ERROR_ACCESS_DENIED;
-	}
-
-	// The earlier the marker is noticed, the less a later removal has to assume about its age
-	const std::optional<guard_clock::time_point>& observeDriverReady() {
-		if (!driver_ready_seen && isDriverSwapChainReady()) {
-			driver_ready_seen = guard_clock::now();
-		}
-
-		return driver_ready_seen;
-	}
-
-	void noteDriverReady() {
-		observeDriverReady();
-	}
-
-	bool isTargetActive(const VIRTUAL_DISPLAY_ADD_OUT& target) {
-		UINT32 pathCount = 0;
-		UINT32 modeCount = 0;
-		if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
-			return false;
-		}
-
-		std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-		std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-		if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
-			return false;
-		}
-
-		return std::any_of(paths.begin(), paths.begin() + pathCount, [&target](const DISPLAYCONFIG_PATH_INFO& path) {
-			return path.targetInfo.id == target.TargetId &&
-				path.targetInfo.adapterId.LowPart == target.AdapterLuid.LowPart &&
-				path.targetInfo.adapterId.HighPart == target.AdapterLuid.HighPart;
-		});
-	}
-
-	// Blocks until the display can be removed without the driver still being busy setting it up
-	void waitUntilSafeToRemove(display_record_t& record, std::chrono::milliseconds max_wait) {
-		const auto started = guard_clock::now();
-		const auto deadline = started + max_wait;
-		auto next_ping = started + 1s;
-		bool waited = false;
-
-		for (;;) {
-			const auto now = guard_clock::now();
-			auto& guard = record.guard;
-
-			if (!guard.active_since && isTargetActive(record.target)) {
-				guard.active_since = now;
-			}
-			if (!guard.driver_ready_since) {
-				guard.driver_ready_since = observeDriverReady();
-			}
-			guard.last_change = std::max(guard.last_change, lastDisplayChange());
-
-			const auto earliest = earliestSafeRemoval(guard);
-			if (now >= earliest) {
-				if (guard.active_since && !guard.driver_ready_since) {
-					// In use for the whole wait without the marker showing up: this driver does not have it
-					driver_ready_marker_missing = true;
-				}
-				break;
-			}
-
-			if (now >= deadline) {
-				BOOST_LOG(warning) << "Removing the virtual display although the driver may still be setting it up"sv;
-				break;
-			}
-
-			if (!waited) {
-				waited = true;
-				BOOST_LOG(info) << "Holding back the removal of the virtual display until the driver has finished setting it up"sv;
-			}
-
-			// There is nothing to wait for when the driver is gone
-			if (now >= next_ping) {
-				if (!PingDriver(SUDOVDA_DRIVER_HANDLE)) {
-					BOOST_LOG(warning) << "The virtual display driver stopped responding while a display removal was pending"sv;
-					break;
-				}
-				next_ping = now + 1s;
-			}
-
-			const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(std::min(earliest, deadline) - now);
-			Sleep((DWORD) std::clamp<long long>(remaining.count(), 1, 100));
-		}
-
-		if (waited) {
-			const auto held_back = std::chrono::duration_cast<std::chrono::milliseconds>(guard_clock::now() - started);
-			BOOST_LOG(info) << "The removal of the virtual display was held back for "sv << held_back.count() << " ms"sv;
-		}
-	}
-
-	// Owns a device information set that is positioned on the SudoVDA adapter device
-	struct driver_devinfo_t {
-		HDEVINFO set = INVALID_HANDLE_VALUE;
-		SP_DEVINFO_DATA data {};
-
-		driver_devinfo_t() = default;
-		driver_devinfo_t(const driver_devinfo_t&) = delete;
-		driver_devinfo_t& operator=(const driver_devinfo_t&) = delete;
-
-		~driver_devinfo_t() {
-			if (set != INVALID_HANDLE_VALUE) {
-				SetupDiDestroyDeviceInfoList(set);
-			}
-		}
-	};
-
-	bool findDriverDevice(driver_devinfo_t& dev) {
-		// The adapter is a root enumerated device of the display class. A device that failed to
-		// start or whose driver crashed is still present, it only is not running.
-		dev.set = SetupDiGetClassDevsA(&SUVDA_CLASS_GUID, "ROOT", nullptr, DIGCF_PRESENT);
-		if (dev.set == INVALID_HANDLE_VALUE) {
-			return false;
-		}
-
-		dev.data.cbSize = sizeof(SP_DEVINFO_DATA);
-		for (DWORD index = 0; SetupDiEnumDeviceInfo(dev.set, index, &dev.data); ++index) {
-			// A list of strings that ends with an empty one, keep room for that terminator
-			char hardware_ids[512] {};
-			if (!SetupDiGetDeviceRegistryPropertyA(dev.set, &dev.data, SPDRP_HARDWAREID, nullptr, (PBYTE) hardware_ids, sizeof(hardware_ids) - 2, nullptr)) {
-				continue;
-			}
-
-			for (const char* id = hardware_ids; *id; id += strlen(id) + 1) {
-				if (_stricmp(id, SUVDA_HARDWARE_ID) == 0) {
-					return true;
-				}
-			}
-		}
-
-		return false;
-	}
-
-	// Same operation as `pnputil /restart-device`: tear down what is left of the device stack and
-	// start the device again.
-	bool restartDriverDevice() {
-		driver_devinfo_t dev;
-		if (!findDriverDevice(dev)) {
-			return false;
-		}
-
-		SP_PROPCHANGE_PARAMS params {};
-		params.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
-		params.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
-		params.StateChange = DICS_PROPCHANGE;
-		params.Scope = DICS_FLAG_GLOBAL;
-		params.HwProfile = 0;
-
-		if (!SetupDiSetClassInstallParamsA(dev.set, &dev.data, &params.ClassInstallHeader, sizeof(params)) ||
-				!SetupDiChangeState(dev.set, &dev.data)) {
-			BOOST_LOG(error) << "Restarting the virtual display driver device failed with error "sv << GetLastError();
-			return false;
-		}
-
-		SP_DEVINSTALL_PARAMS_A install_params {};
-		install_params.cbSize = sizeof(install_params);
-		if (SetupDiGetDeviceInstallParamsA(dev.set, &dev.data, &install_params) && (install_params.Flags & (DI_NEEDRESTART | DI_NEEDREBOOT))) {
-			BOOST_LOG(error) << "Windows wants a reboot before the virtual display driver device can run again"sv;
-			return false;
-		}
-
-		return true;
-	}
-
-	bool waitForDriverDevice(std::chrono::milliseconds timeout) {
-		const auto deadline = guard_clock::now() + timeout;
-		for (;;) {
-			if (getDriverDevice().running()) {
-				return true;
-			}
-			if (guard_clock::now() >= deadline) {
-				return false;
-			}
-			Sleep(250);
-		}
-	}
-
-	// Brings the adapter device back when Windows has stopped it, which is what happens after the
-	// driver crashed more often than Windows is willing to restart it by itself.
-	bool recoverDriverDevice(const driver_device_t& device) {
-		// Guarded by driver_mutex
-		static bool attempted = false;
-		static guard_clock::time_point last_attempt;
-
-		BOOST_LOG(warning) << "The virtual display driver device ["sv << device.instance_id << "] is not running (status 0x"sv
-											 << std::hex << device.status << std::dec << ", problem code "sv << device.problem << ')';
-
-		if (attempted && guard_clock::now() - last_attempt < 30s) {
-			BOOST_LOG(warning) << "Not restarting the virtual display driver device again so soon after the last attempt"sv;
-			return false;
-		}
-		attempted = true;
-		last_attempt = guard_clock::now();
-
-		// Windows restarts a crashed driver by itself a few times, do not get in its way
-		if (waitForDriverDevice(10s)) {
-			BOOST_LOG(info) << "The virtual display driver device came back by itself"sv;
-			return true;
-		}
-
-		BOOST_LOG(info) << "Restarting the virtual display driver device"sv;
-		if (!restartDriverDevice()) {
-			return false;
-		}
-
-		if (!waitForDriverDevice(10s)) {
-			const auto state = getDriverDevice();
-			BOOST_LOG(error) << "The virtual display driver device did not start again (status 0x"sv
-											 << std::hex << state.status << std::dec << ", problem code "sv << state.problem << ')';
-			return false;
-		}
-
-		BOOST_LOG(info) << "The virtual display driver device is running again"sv;
-		return true;
-	}
-
-	bool openDriverHandle(std::chrono::milliseconds timeout) {
-		const auto deadline = guard_clock::now() + timeout;
-		DWORD retryInterval = 20;
-		for (;;) {
-			SUDOVDA_DRIVER_HANDLE = OpenDevice(&SUVDA_INTERFACE_GUID);
-			if (SUDOVDA_DRIVER_HANDLE != INVALID_HANDLE_VALUE) {
-				return true;
-			}
-			if (guard_clock::now() >= deadline) {
-				return false;
-			}
-			Sleep(retryInterval);
-			retryInterval = std::min<DWORD>(retryInterval * 2, 320);
-		}
-	}
-}
-
-driver_device_t getDriverDevice() {
-	driver_device_t device;
-
-	driver_devinfo_t dev;
-	if (!findDriverDevice(dev)) {
-		return device;
-	}
-
-	device.installed = true;
-
-	char instance_id[MAX_DEVICE_ID_LEN] {};
-	if (CM_Get_Device_IDA(dev.data.DevInst, instance_id, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) {
-		device.instance_id = instance_id;
-	}
-
-	ULONG status = 0;
-	ULONG problem = 0;
-	if (CM_Get_DevNode_Status(&status, &problem, dev.data.DevInst, 0) == CR_SUCCESS) {
-		device.status = status;
-		device.problem = problem;
-	}
-
-	return device;
-}
-
-void closeVDisplayDevice() {
-	std::lock_guard lock {driver_mutex};
-
-	if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
-		return;
-	}
-
-	CloseHandle(SUDOVDA_DRIVER_HANDLE);
-
-	SUDOVDA_DRIVER_HANDLE = INVALID_HANDLE_VALUE;
-}
-
-DRIVER_STATUS openVDisplayDevice() {
-	std::lock_guard lock {driver_mutex};
-
-	// A handle to a dead device keeps Windows from tearing it down and starting it again
-	closeVDisplayDevice();
-
-	// Whatever displays an earlier driver instance had are gone with it
-	displays.clear();
-	driver_ready_marker_missing = false;
-	driver_ready_seen.reset();
-
-	if (!openDriverHandle(1200ms)) {
-		const auto device = getDriverDevice();
-		if (!device.installed) {
-			printf("[SUDOVDA] Open device failed!\n");
-			return DRIVER_STATUS::FAILED;
-		}
-
-		if (!device.running() && !recoverDriverDevice(device)) {
-			return DRIVER_STATUS::FAILED;
-		}
-
-		// The device interface shows up a moment after the device has started
-		if (!openDriverHandle(5s)) {
-			BOOST_LOG(warning) << "The virtual display driver device is running, but it cannot be opened"sv;
-			return DRIVER_STATUS::FAILED;
-		}
-	}
-
-	if (!CheckProtocolCompatible(SUDOVDA_DRIVER_HANDLE)) {
-		printf("[SUDOVDA] SUDOVDA protocol not compatible with driver!\n");
-		closeVDisplayDevice();
-		return DRIVER_STATUS::VERSION_INCOMPATIBLE;
-	}
-
-	return DRIVER_STATUS::OK;
-}
-
-bool startPingThread(std::function<void()> failCb) {
-	if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
-		return false;
-	}
-
-	VIRTUAL_DISPLAY_GET_WATCHDOG_OUT watchdogOut;
-	if (GetWatchdogTimeout(SUDOVDA_DRIVER_HANDLE, watchdogOut)) {
-		printf("[SUDOVDA] Watchdog: Timeout %d, Countdown %d\n", watchdogOut.Timeout, watchdogOut.Countdown);
-	} else {
-		printf("[SUDOVDA] Watchdog fetch failed!\n");
-		return false;
-	}
-
-	if (watchdogOut.Timeout) {
-		auto sleepInterval = watchdogOut.Timeout * 1000 / 3;
-		std::thread ping_thread([sleepInterval, failCb = std::move(failCb)]{
-			uint8_t fail_count = 0;
-			for (;;) {
-				if (!sleepInterval) return;
-				if (!PingDriver(SUDOVDA_DRIVER_HANDLE)) {
-					fail_count += 1;
-					if (fail_count > 3) {
-						failCb();
-						return;
-					}
-				};
-				Sleep(sleepInterval);
-			}
-		});
-
-		ping_thread.detach();
-	}
-
-	return true;
-}
-
-bool setRenderAdapterByName(const std::wstring& adapterName) {
-	// Switching the render adapter makes the driver abandon its swap chains
-	display_change_scope_t change_scope;
-
-	if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
-		return false;
-	}
-
-	Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-	if (!SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-		return false;
-	}
-
-	Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-	DXGI_ADAPTER_DESC desc;
-	int i = 0;
-	while (SUCCEEDED(factory->EnumAdapters(i, &adapter))) {
-		i += 1;
-
-		if (!SUCCEEDED(adapter->GetDesc(&desc))) {
-			continue;
-		}
-
-		if (std::wstring_view(desc.Description) != adapterName) {
-			continue;
-		}
-
-		if (SetRenderAdapter(SUDOVDA_DRIVER_HANDLE, desc.AdapterLuid)) {
-			return true;
-		}
-	}
-
-	return false;
-}
-
-std::wstring createVirtualDisplay(
-	const char* s_client_uid,
-	const char* s_client_name,
-	uint32_t width,
-	uint32_t height,
-	uint32_t fps,
-	const GUID& guid
-) {
-	std::lock_guard lock {driver_mutex};
-
-	if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
-		return std::wstring();
-	}
-
-	// Has to be checked first: adding the display is what makes the driver set up a swap chain
-	const auto driver_ready = observeDriverReady();
-
-	VIRTUAL_DISPLAY_ADD_OUT output;
-	if (!AddVirtualDisplay(SUDOVDA_DRIVER_HANDLE, width, height, fps, guid, s_client_name, s_client_uid, output)) {
-		printf("[SUDOVDA] Failed to add virtual display.\n");
-		return std::wstring();
-	}
-
-	// Track the display from the moment the driver has it, whether or not Windows activates it in time.
-	// The driver hands back the existing display when the id is already in use, but it may as well
-	// have dropped that one in the meantime, so every add counts as a new display.
-	auto& record = displays[displayKey(guid)];
-	record = {};
-	record.target = output;
-	record.guard.created = guard_clock::now();
-	record.guard.last_change = record.guard.created;
-	record.guard.driver_ready_since = driver_ready;
-	if (!driver_ready) {
-		BOOST_LOG(info) << "First virtual display since the driver started, setting it up takes a little longer"sv;
-	}
-	noteDisplayChange();
-
-	// Windows needs a moment to make the display part of the desktop, more so right after boot
-	const auto name_deadline = record.guard.created + 3s;
-	DWORD retryInterval = 20;
-	wchar_t deviceName[CCHDEVICENAME]{};
-	while (!GetAddedDisplayName(output, deviceName)) {
-		if (guard_clock::now() >= name_deadline) {
-			printf("[SUDOVDA] Cannot get name for newly added virtual display!\n");
-			return std::wstring();
-		}
-		Sleep(retryInterval);
-		retryInterval = std::min<DWORD>(retryInterval * 2, 320);
-	}
-
-	record.guard.active_since = guard_clock::now();
-
-	wprintf(L"[SUDOVDA] Virtual display added successfully: %ls\n", deviceName);
-	printf("[SUDOVDA] Configuration: W: %d, H: %d, FPS: %d\n", width, height, fps);
-
-	return std::wstring(deviceName);
-}
-
-bool removeVirtualDisplay(const GUID& guid, std::chrono::milliseconds max_wait) {
-	std::lock_guard lock {driver_mutex};
-
-	const auto key = displayKey(guid);
-
-	if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
-		displays.erase(key);
-		return false;
-	}
-
-	if (auto it = displays.find(key); it != displays.end()) {
-		waitUntilSafeToRemove(it->second, max_wait);
-		displays.erase(it);
-	}
-
-	const bool removed = RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE, guid);
-	noteDisplayChange();
-
-	if (removed) {
-		printf("[SUDOVDA] Virtual display removed successfully.\n");
-	}
-
-	return removed;
-}
-
-// START ISOLATED DISPLAY METHODS
-// Shows the coordinates/height/width for the displays in the vector structure
-std::string printAllDisplays(std::vector< struct positionwidthheight*> displays) {
-	int iIndex;
-	std::string sOutput;
-
-	for (iIndex = 0; iIndex < displays.size(); iIndex++)
-	{
-		sOutput += "Index: ";
-		sOutput += std::to_string(iIndex);
-		sOutput += ", X : ";
-		sOutput += std::to_string(displays[iIndex]->position.x);
-		sOutput += ", Y : ";
-		sOutput += std::to_string(displays[iIndex]->position.y);
-		sOutput += ", width : ";
-		sOutput += std::to_string(displays[iIndex]->width);
-		sOutput += ", height : ";
-		sOutput += std::to_string(displays[iIndex]->height);
-		sOutput += "\n";
-
-	}
-	return sOutput;
-}
-
-// Helper method for the rearrangeVirtualDisplayForLowerRight() method to move the unknown unconnected display to be connected to the
-// second display which is assumed to be already connected
-//
-// It will return the move that the unknown display would need to perform
-std::vector < struct coordinates > moveToBeConnected(std::vector < struct coordinates > unknown, std::vector< struct coordinates> connected) {
-	// Figure out if the boxes are connected
-	// Assume that there are 4 points
-	int iIndex, iIndex2;
-
-	std::vector< struct coordinatesdifferences > differences;
-
-	std::vector< struct coordinatesdifferences > vertical;
-	std::vector< struct coordinatesdifferences > horizontal;
-
-	std::vector < struct coordinates >moveResult;
-
-	std::vector < struct coordinates > unknown2;
-
-	struct coordinatesdifferences sTemp1;
-	struct coordinates sNoMove;
-
-	sNoMove.x = 0;
-	sNoMove.y = 0;
-
-	struct coordinates sDoMove;
-	sDoMove.x = 0;
-	sDoMove.y = 0;
-
-	bool bCornerConnect = false;
-	bool bVerticalConnect = false;
-	bool bHorizontalConnect = false;
-
-	int iCountLess;
-	int iCountGreater;
-
-	// Subtract all of the points
-	for (iIndex = 0; iIndex < connected.size(); iIndex += 1) {
-		for (iIndex2 = 0; iIndex2 < unknown.size(); iIndex2 += 1) {
-			sTemp1.left.x = connected[iIndex].x;
-			sTemp1.left.y = connected[iIndex].y;
-			sTemp1.right.x = unknown[iIndex2].x;
-			sTemp1.right.y = unknown[iIndex2].y;
-
-			sTemp1.Difference.x = sTemp1.left.x - sTemp1.right.x;
-			sTemp1.Difference.y = sTemp1.left.y - sTemp1.right.y;
-
-			sTemp1.AbsDifference.x = abs(sTemp1.Difference.x);
-			sTemp1.AbsDifference.y = abs(sTemp1.Difference.y);
-
-			differences.push_back(sTemp1);
-		}
-	}
-
-	for (iIndex = 0; iIndex < differences.size(); iIndex += 1) {
-
-		// See if they are any corner connects
-		sTemp1 = differences[iIndex];
-		if (sTemp1.AbsDifference.x <= 1 && sTemp1.AbsDifference.y <= 1) {
-			bCornerConnect = true;
-			break;
-		}
-
-		// See if there are any vertical connects
-		if (sTemp1.AbsDifference.x <= 1) {
-			vertical.push_back(sTemp1);
-		}
-
-		// See if there are any horizontal connects
-		if (sTemp1.AbsDifference.y <= 1) {
-			horizontal.push_back(sTemp1);
-		}
-	}
-
-	// Check the vertical connects
-	iCountLess = 0;
-	iCountGreater = 0;
-	for (iIndex = 0; iIndex < vertical.size(); iIndex += 1) {
-		if (vertical[iIndex].left.y <= vertical[iIndex].right.y) {
-			iCountLess += 1;
-		}
-		if (vertical[iIndex].left.y >= vertical[iIndex].right.y) {
-			iCountGreater += 1;
-		}
-	}
-
-	// Check the sum off all of the counts
-	if (((iCountLess > 0) && (iCountGreater == 0)) ||
-		((iCountGreater > 0) && (iCountLess == 0)) ||
-		(iCountLess == 0 && iCountGreater == 0)) {
-		// Boxes are on the same vertical but above or below each other
-		bVerticalConnect = false;
-	} else {
-		bVerticalConnect = true;
-	}
-
-	// Check the horizontal connects
-	iCountLess = 0;
-	iCountGreater = 0;
-	for (iIndex = 0; iIndex < horizontal.size(); iIndex += 1) {
-		if (horizontal[iIndex].left.x <= horizontal[iIndex].right.x) {
-			iCountLess += 1;
-		}
-		if (horizontal[iIndex].left.x >= horizontal[iIndex].right.x) {
-			iCountGreater += 1;
-		}
-	}
-	// Check the sum off all of the counts
-	if (((iCountLess > 0) && (iCountGreater == 0)) ||
-		((iCountGreater > 0) && (iCountLess == 0)) ||
-		(iCountLess == 0 && iCountGreater == 0)) {
-		// Boxes are on the same horizontal but to the left or right of each other
-		bHorizontalConnect = false;
-	} else {
-		bHorizontalConnect = true;
-	}
-
-	// End the logic if there is no move required
-	if (bHorizontalConnect == true ||
-		bVerticalConnect == true ||
-		bCornerConnect == true) {
-		moveResult.push_back(sNoMove);
-		return moveResult;
-	}
-
-	// Otherwise, show the move required
-	int iShortestX = INT_MAX;
-	int iShortestXIndex = -1;
-
-	// Try the horizontal (x) move first
-	for (iIndex = 0; iIndex < differences.size(); iIndex += 1) {
-		if (differences[iIndex].AbsDifference.x < iShortestX) {
-			iShortestXIndex = iIndex;
-			iShortestX = differences[iIndex].AbsDifference.x;
-		}
-	}
-
-	if (iShortestX <= 1) {
-		// X move is not required
-	} else {
-		// This is the X to move
-		sDoMove.x = differences[iShortestXIndex].Difference.x;
-
-		// Perform the x move on the left so that we can check the y
-		unknown2 = unknown;
-		for (iIndex = 0; iIndex < unknown2.size(); iIndex += 1) {
-			unknown2[iIndex].x += sDoMove.x;
-		}
-
-		// Call oneself recursively only once so that we can see if there is Y to do.
-		std::vector < struct coordinates >moveResult2;
-		moveResult2 = moveToBeConnected(unknown2, connected);
-
-		// Format the answer for a return
-		sDoMove.y = moveResult2[0].y;
-
-		moveResult.push_back(sDoMove);
-		return moveResult;
-	}
-
-	// Figure out the y move required
-	// Otherwise, show the move required
-	int iShortestY = INT_MAX;
-	int iShortestYIndex = -1;
-
-	// Try the horizontal (x) move first
-	for (iIndex = 0; iIndex < differences.size(); iIndex += 1) {
-		if (differences[iIndex].AbsDifference.y < iShortestY) {
-			iShortestYIndex = iIndex;
-			iShortestY = differences[iIndex].AbsDifference.y;
-		}
-	}
-
-	if (iShortestY <= 1) {
-		// Y move is not required
-	} else {
-		// This is the Y to move
-		sDoMove.y = differences[iShortestYIndex].Difference.y;
-		moveResult.push_back(sDoMove);
-		return moveResult;
-	}
-	moveResult.push_back(sNoMove);
-	return moveResult;
-}
-
-// Main method to rearrange the displays to have one isolated display in the lower right and
-// move the other displays as necessary especially if there are holes
-std::vector< struct positionwidthheight*>rearrangeVirtualDisplayForLowerRight(std::vector< struct positionwidthheight*> displays) {
-
-	// Make a temporary connected List based on the current Displays
-	// Here connected means that the displays are "touching" by either the
-	// vertical axis or a horizontal axis or a corner.
-	int count = displays.size();
-	std::vector< int > vConnected(count, 0);
-
-	// Need the index of the virtual display to put into the lower right corner as primary
-	int changeIndex = 0;
-
-	// Find the Maxx and Maxy for the current displays
-	int imaxx = INT_MIN;
-	int imaxy = INT_MIN;
-	int imaxindex = -1;
-
-	int itempx;
-	int itempy;
-	int itempvalid = 0;
-
-	// Figure out the maxx and maxy, and the index for that rectangle
-	for (int index = 0; index < count; index++) {
-		itempx = displays[index]->position.x + displays[index]->width;
-		itempy = displays[index]->position.y + displays[index]->height;
-		itempvalid = 1;
-		if (changeIndex == index) {
-			itempvalid = 0;
-		}
-		if (itempvalid > 0) {
-			if (imaxx < itempx) {
-				imaxx = itempx;
-				imaxy = itempy;
-				imaxindex = index;
-			} else if (imaxx == itempx) {
-				if (imaxy < itempy) {
-					imaxy = itempy;
-					imaxindex = index;
-				}
-			}
-		}
-	}
-
-
-	// Adjust all of the other windows based on the offset for the display that will be 0,0 in the lower right corner.
-	if (imaxindex > -1) {
-		// Adjusting other displays based on the offset for the display that will be 0,0 in the lower right corner
-		for (int index = 0; index < count; index++) {
-			itempvalid = 1;
-			if (changeIndex == index) {
-				itempvalid = 0;
-			}
-			if (itempvalid > 0) {
-				displays[index]->position.x -= imaxx;
-				displays[index]->position.y -= imaxy;
-			}
-		}
-	}
-
-	// Get the location, width and height of the window that is moving
-	// Make sure the correct display is set to 0,0.
-	for (int index = 0; index < count; index++) {
-			if (index == changeIndex) {
-				displays[index]->position.x = 0;
-				displays[index]->position.y = 0;
-				vConnected[index] = 1;
-			}
-	}
-
-	bool bAddedConnected;
-	int connectedboxx, connectedboxy, connectedboxwidth, connectedboxheight;
-	int secondboxx, secondboxy, secondboxwidth, secondboxheight, secondboxindex;
-
-	bool bFirstTime = true;
-	int xmin;
-	int ymin;
-	int minindexconnected;
-	int minindexnonconnected;
-
-	std::vector< struct coordinates> connectedboxpoints;
-	std::vector< struct coordinates> secondboxpoints;
-	struct coordinates sTempCoordinates;
-
-	// MAIN LOOP to rearrange displays to be connected to each other.
-	// This is either corner to corner or vertical side or horizontal side
-	do {
-		xmin = INT_MAX;
-		ymin = INT_MAX;
-		minindexconnected = -1;
-		minindexnonconnected = -1;
-
-		do {
-			bAddedConnected = false;
-
-			for (int index = 0; index < count; index++) {
-				if (vConnected[index] == 1) {
-					// Skip the virtual window if this is not the first time because we do not want an displays connected to it
-					if (bFirstTime == false && index == changeIndex) {
-						continue;
-					}
-
-					connectedboxx = displays[index]->position.x;
-					connectedboxy = displays[index]->position.y;
-					connectedboxwidth = displays[index]->width;
-					connectedboxheight = displays[index]->height;
-
-					connectedboxpoints.clear();
-
-					sTempCoordinates.x = connectedboxx;
-					sTempCoordinates.y = connectedboxy;
-					connectedboxpoints.push_back(sTempCoordinates);
-
-					sTempCoordinates.x = connectedboxx + connectedboxwidth;
-					sTempCoordinates.y = connectedboxy;
-					connectedboxpoints.push_back(sTempCoordinates);
-
-					sTempCoordinates.x = connectedboxx;
-					sTempCoordinates.y = connectedboxy + connectedboxheight;
-					connectedboxpoints.push_back(sTempCoordinates);
-
-					sTempCoordinates.x = connectedboxx + connectedboxwidth;
-					sTempCoordinates.y = connectedboxy + connectedboxheight;
-					connectedboxpoints.push_back(sTempCoordinates);
-
-					// Go through all other boxes and see if there is a connected box to this one
-					for (int index2 = 0; index2 < count; index2++) {
-						if (index2 == index || vConnected[index2] == 1 || index2 == changeIndex) {
-							// Skip oneself and the skip boxes already connected and skip over changeIndex
-							continue;
-						}
-						secondboxx = displays[index2]->position.x;
-						secondboxy = displays[index2]->position.y;
-						secondboxwidth = displays[index2]->width;
-						secondboxheight = displays[index2]->height;
-						secondboxindex = index2;
-
-						secondboxpoints.clear();
-
-						sTempCoordinates.x = secondboxx;
-						sTempCoordinates.y = secondboxy;
-						secondboxpoints.push_back(sTempCoordinates);
-
-						sTempCoordinates.x = secondboxx + secondboxwidth;
-						sTempCoordinates.y = secondboxy;
-						secondboxpoints.push_back(sTempCoordinates);
-
-						sTempCoordinates.x = secondboxx;
-						sTempCoordinates.y = secondboxy + secondboxheight;
-						secondboxpoints.push_back(sTempCoordinates);
-
-						sTempCoordinates.x = secondboxx + secondboxwidth;
-						sTempCoordinates.y = secondboxy + secondboxheight;
-						secondboxpoints.push_back(sTempCoordinates);
-
-						// What would it take to MOVE the display to be connected to another connected display
-						// The result of this may not be used as there may be a closer display when we go through the list
-						std::vector < struct coordinates > sToMove = moveToBeConnected(secondboxpoints, connectedboxpoints);
-
-						// No movement necessary
-						if (sToMove[0].x == 0 && sToMove[0].y == 0) {
-							vConnected[secondboxindex] = 1;
-
-							// NEWLY ADDED
-							bFirstTime = false;
-
-							bAddedConnected = true;
-							xmin = INT_MAX;
-							ymin = INT_MAX;
-
-							// Need to restart the whole loop sequence to not connect more than one at the same time.
-							break;
-						} else {
-							if (index != changeIndex) {
-								// Want to see if this display would be the closest one to move via the x coordinates
-								if (abs(sToMove[0].x) < xmin) {
-									xmin = abs(sToMove[0].x);
-									ymin = abs(sToMove[0].y);
-									minindexconnected = index;
-									minindexnonconnected = index2;
-								}
-							}
-						}
-					}
-				}
-
-				// Need to restart the whole loop sequence to not connect more than one at the same time.
-				if (bAddedConnected == true) {
-					break;
-				}
-			}
-		} while (bAddedConnected == true);
-
-		// We are finish adding the connected box during the initial pass throguh
-		// We should also have the minimal display to move
-		bFirstTime = false;
-
-		if (xmin != INT_MAX || ymin != INT_MAX) {
-			connectedboxx = displays[minindexconnected]->position.x;
-			connectedboxy = displays[minindexconnected]->position.y;
-			connectedboxwidth = displays[minindexconnected]->width;
-			connectedboxheight = displays[minindexconnected]->height;
-
-			connectedboxpoints.clear();
-
-			sTempCoordinates.x = connectedboxx;
-			sTempCoordinates.y = connectedboxy;
-			connectedboxpoints.push_back(sTempCoordinates);
-
-			sTempCoordinates.x = connectedboxx + connectedboxwidth;
-			sTempCoordinates.y = connectedboxy;
-			connectedboxpoints.push_back(sTempCoordinates);
-
-			sTempCoordinates.x = connectedboxx;
-			sTempCoordinates.y = connectedboxy + connectedboxheight;
-			connectedboxpoints.push_back(sTempCoordinates);
-
-			sTempCoordinates.x = connectedboxx + connectedboxwidth;
-			sTempCoordinates.y = connectedboxy + connectedboxheight;
-			connectedboxpoints.push_back(sTempCoordinates);
-
-
-
-			secondboxx = displays[minindexnonconnected]->position.x;
-			secondboxy = displays[minindexnonconnected]->position.y;
-			secondboxwidth = displays[minindexnonconnected]->width;
-			secondboxheight = displays[minindexnonconnected]->height;
-			secondboxindex = minindexnonconnected;
-
-			secondboxpoints.clear();
-
-			sTempCoordinates.x = secondboxx;
-			sTempCoordinates.y = secondboxy;
-			secondboxpoints.push_back(sTempCoordinates);
-
-			sTempCoordinates.x = secondboxx + secondboxwidth;
-			sTempCoordinates.y = secondboxy;
-			secondboxpoints.push_back(sTempCoordinates);
-
-			sTempCoordinates.x = secondboxx;
-			sTempCoordinates.y = secondboxy + secondboxheight;
-			secondboxpoints.push_back(sTempCoordinates);
-
-			sTempCoordinates.x = secondboxx + secondboxwidth;
-			sTempCoordinates.y = secondboxy + secondboxheight;
-			secondboxpoints.push_back(sTempCoordinates);
-
-			// Perform the actual move
-			std::vector < struct coordinates > sToMove = moveToBeConnected(secondboxpoints, connectedboxpoints);
-
-			// Apply the move to the array of displays
-			displays[minindexnonconnected]->position.x += sToMove[0].x;
-			displays[minindexnonconnected]->position.y += sToMove[0].y;
-		}
-	} while (xmin != INT_MAX);
-
-	return displays;
-}
-
-// Utility function to match the DeviceString to the Display Names
-// Typical DeviceStrings are the driver names
-//
-// Example: matchDisplay(L"SudoMaker Virtual Display Adapter")
-// Result: L"\\\\.\\Display2"
-
-std::vector <std::wstring> matchDisplay(std::wstring sMatch) {
-	DISPLAY_DEVICEW displayDevice;
-	displayDevice.cb = sizeof(DISPLAY_DEVICE);
-
-	std::wstring matchDeviceName;
-
-	std::vector <std::wstring>vMatches;
-
-	int deviceIndex = 0;
-	while (EnumDisplayDevicesW(NULL, deviceIndex, &displayDevice, 0)) {
-		if (std::wstring(displayDevice.DeviceString) == sMatch &&
-			displayDevice.StateFlags > 0) {
-			matchDeviceName = displayDevice.DeviceName;
-			vMatches.push_back(matchDeviceName);
-		}
-		deviceIndex++;
-	}
-	return vMatches;
-}
-
-// END ISOLATED DISPLAY METHODS
-}
+  bool use_sunshine_driver() {
+    return config::video.dd.use_sunshine_virtual_display_driver;
+  }
+}  // namespace
+
+namespace VDISPLAY {
+  std::optional<std::shared_ptr<void>> retain_borrow_native_resources() {
+    const auto sunshine = VDISPLAY_SUNSHINE::retain_borrow_native_resources();
+    const auto sudovda = VDISPLAY_SUDOVDA::retain_borrow_native_resources();
+    if (!sunshine || !sudovda) return std::nullopt;
+    return std::static_pointer_cast<void>(std::make_shared<std::vector<std::shared_ptr<void>>>(
+      std::initializer_list<std::shared_ptr<void>> {*sunshine, *sudovda}));
+  }
+
+  void closeVDisplayDevice() {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return ;
+    VDISPLAY_SUNSHINE::closeVDisplayDevice();
+    VDISPLAY_SUDOVDA::closeVDisplayDevice();
+  }
+
+  DRIVER_STATUS openVDisplayDevice() {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return DRIVER_STATUS::FAILED;
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::openVDisplayDevice() : VDISPLAY_SUDOVDA::openVDisplayDevice();
+  }
+
+  bool ensure_driver_is_ready() {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return false;
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::ensure_driver_is_ready() : VDISPLAY_SUDOVDA::ensure_driver_is_ready();
+  }
+
+  bool startPingThread(std::function<void()> failCb) {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::startPingThread(std::move(failCb)) : VDISPLAY_SUDOVDA::startPingThread(std::move(failCb));
+  }
+
+  void setWatchdogFeedingEnabled(bool enable) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return ;
+    if (use_sunshine_driver()) {
+      VDISPLAY_SUNSHINE::setWatchdogFeedingEnabled(enable);
+    } else {
+      VDISPLAY_SUDOVDA::setWatchdogFeedingEnabled(enable);
+    }
+  }
+
+  bool setRenderAdapterByLuid(
+    const LUID &adapter_luid,
+    const std::wstring &adapter_name,
+    const std::uint64_t dedicated_video_memory,
+    const std::uint64_t shared_system_memory
+  ) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return false;
+    return use_sunshine_driver() ?
+             VDISPLAY_SUNSHINE::setRenderAdapterByLuid(
+               adapter_luid,
+               adapter_name,
+               dedicated_video_memory,
+               shared_system_memory
+             ) :
+             VDISPLAY_SUDOVDA::setRenderAdapterByLuid(
+               adapter_luid,
+               adapter_name,
+               dedicated_video_memory,
+               shared_system_memory
+             );
+  }
+
+  bool setRenderAdapterByName(const std::wstring &adapterName) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return false;
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::setRenderAdapterByName(adapterName) : VDISPLAY_SUDOVDA::setRenderAdapterByName(adapterName);
+  }
+
+  bool setRenderAdapterWithMostDedicatedMemory() {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return false;
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::setRenderAdapterWithMostDedicatedMemory() : VDISPLAY_SUDOVDA::setRenderAdapterWithMostDedicatedMemory();
+  }
+
+  bool applyConfiguredRenderAdapterPreference(const std::string_view context) {
+    const auto adapter = platf::resolve_preferred_render_adapter(
+      config::video.adapter_name,
+      config::video.adapter_pnp_id
+    );
+    if (!adapter) {
+      BOOST_LOG(error)
+        << "Virtual-display render-adapter preference could not be resolved for "
+        << context << " (configured_name='" << config::video.adapter_name
+        << "', configured_pnp_id='" << config::video.adapter_pnp_id
+        << "', status=" << platf::adapter_resolution_status_name(adapter.status)
+        << "). No fallback adapter will be used.";
+      return false;
+    }
+
+    if (!setRenderAdapterByLuid(
+          *adapter.luid,
+          platf::from_utf8(adapter.description),
+          adapter.dedicated_video_memory,
+          adapter.shared_system_memory
+        )) {
+      BOOST_LOG(error)
+        << "Virtual display rejected render-adapter request for '"
+        << adapter.description << "'"
+        << (adapter.pnp_id.empty() ? std::string {} : " (" + adapter.pnp_id + ")")
+        << " during " << context << ". No fallback adapter will be used.";
+      return false;
+    }
+    return true;
+  }
+
+  bool configuredRenderAdapterMatchesVirtualDisplay(
+    const GUID &guid,
+    const std::string_view context
+  ) {
+    const auto desired = platf::resolve_preferred_render_adapter(
+      config::video.adapter_name,
+      config::video.adapter_pnp_id
+    );
+    if (!desired) {
+      BOOST_LOG(error)
+        << "Cannot validate virtual-display render-adapter request provenance for "
+        << context << " because the configured preference is unresolved (status="
+        << platf::adapter_resolution_status_name(desired.status) << ").";
+      return false;
+    }
+    return use_sunshine_driver() ?
+             VDISPLAY_SUNSHINE::renderAdapterRequestProvenanceMatches(
+               guid,
+               *desired.luid,
+               context
+             ) :
+             VDISPLAY_SUDOVDA::renderAdapterRequestProvenanceMatches(
+               guid,
+               *desired.luid,
+               context
+             );
+  }
+
+  void ensureVirtualDisplayRegistryDefaults() {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return ;
+    if (use_sunshine_driver()) {
+      VDISPLAY_SUNSHINE::ensureVirtualDisplayRegistryDefaults();
+    } else {
+      VDISPLAY_SUDOVDA::ensureVirtualDisplayRegistryDefaults();
+    }
+  }
+
+  std::optional<VirtualDisplayCreationResult> createVirtualDisplay(
+    const char *s_client_uid,
+    const char *s_client_name,
+    const char *s_hdr_profile,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    const GUID &guid,
+    uint32_t base_fps_millihz,
+    bool framegen_refresh_active,
+    int framegen_refresh_multiplier,
+    std::optional<bool> hdr_requested,
+    bool allow_pending_enumeration,
+    bool replace_existing,
+    bool preserve_peer_displays,
+    bool requested_resolution_only
+  ) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return {};
+    if (use_sunshine_driver()) {
+      return VDISPLAY_SUNSHINE::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, requested_resolution_only);
+    }
+    if (requested_resolution_only) return std::nullopt;
+    return VDISPLAY_SUDOVDA::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays);
+  }
+
+  bool hasOwnedSunshineVirtualDisplays() {
+    return VDISPLAY_SUNSHINE::hasOwnedVirtualDisplays();
+  }
+
+  bool allowsSharedCatalogCapture() {
+    // The current create-backend choice does not identify an existing capture.
+    // Keep inspecting Sunshine until its last owned lease has been released.
+    return (!use_sunshine_driver() && !hasOwnedSunshineVirtualDisplays()) ||
+           VDISPLAY_SUNSHINE::allowsSharedCatalogCapture();
+  }
+
+  bool supportsRequestedResolutionCatalog() {
+    return use_sunshine_driver() && VDISPLAY_SUNSHINE::supportsRequestedResolutionCatalog();
+  }
+
+  std::optional<bool> virtualDisplayCatalogMatches(const GUID &guid, uint32_t width, uint32_t height, bool requested_only) {
+    if (!use_sunshine_driver() && !hasOwnedSunshineVirtualDisplays()) return requested_only ? std::optional<bool> {} : std::optional<bool> {true};
+    return VDISPLAY_SUNSHINE::virtualDisplayCatalogMatches(guid, width, height, requested_only);
+  }
+
+  void applyHdrProfileToOutput(const char *s_client_name, const char *s_hdr_profile, const char *s_device_id) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return ;
+    if (use_sunshine_driver()) {
+      VDISPLAY_SUNSHINE::applyHdrProfileToOutput(s_client_name, s_hdr_profile, s_device_id);
+    } else {
+      VDISPLAY_SUDOVDA::applyHdrProfileToOutput(s_client_name, s_hdr_profile, s_device_id);
+    }
+  }
+
+  void restorePhysicalHdrProfiles() {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return ;
+    VDISPLAY_SUNSHINE::restorePhysicalHdrProfiles();
+    VDISPLAY_SUDOVDA::restorePhysicalHdrProfiles();
+  }
+
+  bool removeVirtualDisplay(const GUID &guid) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return false;
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::removeVirtualDisplay(guid) : VDISPLAY_SUDOVDA::removeVirtualDisplay(guid);
+  }
+
+  bool removeAllVirtualDisplays() {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrowed_output_mutation) return false;
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::removeAllVirtualDisplays() : VDISPLAY_SUDOVDA::removeAllVirtualDisplays();
+  }
+
+  void schedule_virtual_display_recovery_monitor(const VirtualDisplayRecoveryParams &params) {
+    if (use_sunshine_driver()) {
+      VDISPLAY_SUNSHINE::schedule_virtual_display_recovery_monitor(params);
+    } else {
+      VDISPLAY_SUDOVDA::schedule_virtual_display_recovery_monitor(params);
+    }
+  }
+
+  void cancel_virtual_display_recovery_monitor(const GUID &guid) {
+    // The display may have been created by either backend before a
+    // configuration change, so cancel the matching identity in both.
+    VDISPLAY_SUNSHINE::cancel_virtual_display_recovery_monitor(guid);
+    VDISPLAY_SUDOVDA::cancel_virtual_display_recovery_monitor(guid);
+  }
+
+  void cancel_all_virtual_display_recovery_monitors() {
+    // A retained display may have been created by either backend before a
+    // configuration change. Cancellation is non-destructive and non-latching,
+    // so cover both registries and allow the next session to arm fresh workers.
+    VDISPLAY_SUNSHINE::cancel_all_virtual_display_recovery_monitors();
+    VDISPLAY_SUDOVDA::cancel_all_virtual_display_recovery_monitors();
+  }
+
+  void request_virtual_display_recovery_shutdown() {
+    VDISPLAY_SUNSHINE::request_virtual_display_recovery_shutdown();
+    VDISPLAY_SUDOVDA::request_virtual_display_recovery_shutdown();
+  }
+
+  void join_virtual_display_recovery_monitors() {
+    VDISPLAY_SUNSHINE::join_virtual_display_recovery_monitors();
+    VDISPLAY_SUDOVDA::join_virtual_display_recovery_monitors();
+  }
+
+  bool is_virtual_display_guid_tracked(const GUID &guid) {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::is_virtual_display_guid_tracked(guid) : VDISPLAY_SUDOVDA::is_virtual_display_guid_tracked(guid);
+  }
+
+  std::optional<std::string> resolveVirtualDisplayDeviceId(const std::wstring &display_name) {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::resolveVirtualDisplayDeviceId(display_name) : VDISPLAY_SUDOVDA::resolveVirtualDisplayDeviceId(display_name);
+  }
+
+  std::optional<std::string> resolveVirtualDisplayDeviceIdForClient(const std::string &client_name) {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::resolveVirtualDisplayDeviceIdForClient(client_name) : VDISPLAY_SUDOVDA::resolveVirtualDisplayDeviceIdForClient(client_name);
+  }
+
+  std::optional<std::string> resolveActiveVirtualDisplayDeviceId(const std::string &preferred_output_identifier, const std::string &client_name, bool allow_any_fallback) {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::resolveActiveVirtualDisplayDeviceId(preferred_output_identifier, client_name, allow_any_fallback) : VDISPLAY_SUDOVDA::resolveActiveVirtualDisplayDeviceId(preferred_output_identifier, client_name, allow_any_fallback);
+  }
+
+  std::optional<std::string> resolveActiveVirtualDisplayDeviceIdForStableId(
+    const std::string &stable_id,
+    const std::string &preferred_output_identifier,
+    const std::string &client_name,
+    bool allow_any_fallback
+  ) {
+    if (use_sunshine_driver()) {
+      return VDISPLAY_SUNSHINE::resolveActiveVirtualDisplayDeviceIdForStableId(stable_id, preferred_output_identifier, client_name, allow_any_fallback);
+    }
+    return VDISPLAY_SUDOVDA::resolveActiveVirtualDisplayDeviceIdForStableId(
+      stable_id,
+      preferred_output_identifier,
+      client_name,
+      allow_any_fallback
+    );
+  }
+
+  std::optional<std::string> resolveAnyVirtualDisplayDeviceId() {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::resolveAnyVirtualDisplayDeviceId() : VDISPLAY_SUDOVDA::resolveAnyVirtualDisplayDeviceId();
+  }
+
+  bool is_virtual_display_output(const std::string &output_identifier) {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::is_virtual_display_output(output_identifier) : VDISPLAY_SUDOVDA::is_virtual_display_output(output_identifier);
+  }
+
+  bool is_sunshine_virtual_display_output(const std::string &output_identifier) {
+    return VDISPLAY_SUNSHINE::is_virtual_display_output(output_identifier);
+  }
+
+  bool driver_supports_frame_push_capture() {
+    return VDISPLAY_SUNSHINE::driver_supports_frame_push_capture();
+  }
+
+  std::optional<FramePushTarget> frame_push_target_for_output(const std::string &output_identifier) {
+    if (!use_sunshine_driver()) return std::nullopt;
+    return VDISPLAY_SUNSHINE::frame_push_target_for_output(output_identifier);
+  }
+
+  bool is_virtual_display_selection(const std::string &output_identifier) {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::is_virtual_display_selection(output_identifier) : VDISPLAY_SUDOVDA::is_virtual_display_selection(output_identifier);
+  }
+
+  std::vector<std::wstring> matchDisplay(std::wstring sMatch) {
+    const auto displays = enumerateVirtualDisplays();
+    std::vector<std::wstring> matches;
+    for (const auto &display : displays) {
+      if (display.device_name.find(sMatch) != std::wstring::npos) {
+        matches.push_back(display.device_name);
+      } else if (display.friendly_name.find(sMatch) != std::wstring::npos) {
+        matches.push_back(display.friendly_name);
+      }
+    }
+    return matches;
+  }
+
+  bool isVirtualDisplayDriverInstalled() {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::isVirtualDisplayDriverInstalled() : VDISPLAY_SUDOVDA::isSudaVDADriverInstalled();
+  }
+
+  std::vector<VirtualDisplayInfo> enumerateVirtualDisplays() {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::enumerateVirtualDisplays() : VDISPLAY_SUDOVDA::enumerateSudaVDADisplays();
+  }
+
+  bool has_active_physical_display() {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::has_active_physical_display() : VDISPLAY_SUDOVDA::has_active_physical_display();
+  }
+
+  bool should_auto_enable_virtual_display() {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::should_auto_enable_virtual_display() : VDISPLAY_SUDOVDA::should_auto_enable_virtual_display();
+  }
+
+  ensure_display_result ensure_display(const std::optional<LUID> &required_adapter_luid) {
+    const bool sunshine_backend = use_sunshine_driver();
+    auto result = sunshine_backend ?
+                    VDISPLAY_SUNSHINE::ensure_display(required_adapter_luid) :
+                    VDISPLAY_SUDOVDA::ensure_display(required_adapter_luid);
+    result.backend = sunshine_backend ?
+                       ensure_display_backend_e::sunshine :
+                       ensure_display_backend_e::sudovda;
+    return result;
+  }
+
+  std::optional<std::string> resolveUsableDisplayName(const std::string &device_id) {
+    if (device_id.empty()) {
+      return std::nullopt;
+    }
+
+    const auto devices =
+      platf::display_helper::Coordinator::instance().enumerate_devices(
+        display_device::DeviceEnumerationDetail::Minimal
+      );
+    if (!devices) {
+      return std::nullopt;
+    }
+
+    for (const auto &device : *devices) {
+      if (device.m_device_id.empty() ||
+          !boost::iequals(device.m_device_id, device_id)) {
+        continue;
+      }
+      if (device.m_display_name.empty()) {
+        return std::nullopt;
+      }
+      return device.m_display_name;
+    }
+    return std::nullopt;
+  }
+
+  void cleanup_ensure_display(const ensure_display_result &result) {
+    switch (result.backend) {
+      case ensure_display_backend_e::sunshine:
+        VDISPLAY_SUNSHINE::cleanup_ensure_display(result);
+        return;
+      case ensure_display_backend_e::sudovda:
+        VDISPLAY_SUDOVDA::cleanup_ensure_display(result);
+        return;
+      case ensure_display_backend_e::none:
+        return;
+    }
+  }
+
+  bool has_retained_ensure_display() {
+    // A retained display can outlive a configuration switch between
+    // backends. Query both ownership registries instead of assuming the
+    // currently selected backend owns all retained state.
+    return VDISPLAY_SUNSHINE::has_retained_ensure_display() ||
+           VDISPLAY_SUDOVDA::has_retained_ensure_display();
+  }
+
+  std::vector<TrackedDisplayCleanupTarget> tracked_display_cleanup_targets() {
+    auto result = VDISPLAY_SUNSHINE::tracked_display_cleanup_targets();
+    auto sudovda = VDISPLAY_SUDOVDA::tracked_display_cleanup_targets();
+    result.insert(result.end(), std::make_move_iterator(sudovda.begin()), std::make_move_iterator(sudovda.end()));
+    return result;
+  }
+
+  bool tracked_display_cleanup_target_matches(const TrackedDisplayCleanupTarget &target) {
+    switch (target.backend) {
+      case ensure_display_backend_e::sunshine:
+        return VDISPLAY_SUNSHINE::tracked_display_cleanup_target_matches(target.guid_bytes, target.device_id);
+      case ensure_display_backend_e::sudovda:
+        return VDISPLAY_SUDOVDA::tracked_display_cleanup_target_matches(target.guid_bytes, target.device_id);
+      case ensure_display_backend_e::none:
+        return false;
+    }
+    return false;
+  }
+
+  bool remove_tracked_display_cleanup_target(const TrackedDisplayCleanupTarget &target) {
+    switch (target.backend) {
+      case ensure_display_backend_e::sunshine:
+        return VDISPLAY_SUNSHINE::remove_tracked_display_cleanup_target(target);
+      case ensure_display_backend_e::sudovda:
+        return VDISPLAY_SUDOVDA::remove_tracked_display_cleanup_target(target);
+      case ensure_display_backend_e::none:
+        return false;
+    }
+    return false;
+  }
+
+  std::optional<bool> is_any_managed_virtual_display_output(const std::string &output_identifier) {
+    if (output_identifier.empty()) return std::nullopt;
+    const auto tracked_targets = tracked_display_cleanup_targets();
+    if (std::any_of(tracked_targets.begin(), tracked_targets.end(), [&](const auto &target) {
+          return boost::iequals(target.device_id, output_identifier);
+        })) {
+      return true;
+    }
+    const auto sunshine = VDISPLAY_SUNSHINE::classify_virtual_display_output(output_identifier);
+    const auto sudovda = VDISPLAY_SUDOVDA::classify_virtual_display_output(output_identifier);
+    if ((sunshine && *sunshine) || (sudovda && *sudovda)) return true;
+    if (!sunshine || !sudovda) return std::nullopt;
+    return false;
+  }
+
+  void cleanup_retained_ensure_display() {
+    // Each backend must remove the GUID it actually retained. Do not rebuild
+    // a persistent identity here: driver-accepted state can diverge from the
+    // deterministic probe UUID and may not be visible to Windows yet.
+    VDISPLAY_SUNSHINE::cleanup_retained_ensure_display();
+    VDISPLAY_SUDOVDA::cleanup_retained_ensure_display();
+  }
+}  // namespace VDISPLAY

@@ -6,7 +6,13 @@
 
 // lib includes
 #include <boost/log/common.hpp>
+#include <boost/log/expressions.hpp>
 #include <boost/log/sinks.hpp>
+#include <filesystem>
+#include <optional>
+#include <vector>
+// Expose the severity attribute keyword to all translation units
+BOOST_LOG_ATTRIBUTE_KEYWORD(severity, "Severity", int)
 
 using text_sink = boost::log::sinks::asynchronous_sink<boost::log::sinks::text_ostream_backend>;
 
@@ -55,6 +61,37 @@ namespace logging {
    * @examples_end
    */
   [[nodiscard]] std::unique_ptr<deinit_t> init(int min_log_level, const std::string &log_file);
+  [[nodiscard]] std::unique_ptr<deinit_t> init(int min_log_level, const char *log_file);
+
+  /**
+   * @brief Initialize the logging system (filesystem path overload).
+   * @details Accepts a std::filesystem::path to correctly handle wide/UTF-8 paths on Windows.
+   */
+  [[nodiscard]] std::unique_ptr<deinit_t> init(int min_log_level, const std::filesystem::path &log_file);
+
+  /**
+   * @brief Initialize logging in single-file mode (no session rotation). Intended for helper tools/tests.
+   */
+  [[nodiscard]] std::unique_ptr<deinit_t> init_single_file(int min_log_level, const std::string &log_file);
+  [[nodiscard]] std::unique_ptr<deinit_t> init_single_file(int min_log_level, const char *log_file);
+  [[nodiscard]] std::unique_ptr<deinit_t> init_single_file(int min_log_level, const std::filesystem::path &log_file);
+
+  /**
+   * @brief Initialize the logging system in append mode.
+   * @param min_log_level The minimum log level to output.
+   * @param log_file The log file to write to.
+   * @return An object that will deinitialize the logging system when it goes out of scope.
+   * @details Opens the file with append semantics to avoid truncation races when multiple
+   *          processes write to the same log. Writes a UTF-8 BOM only if the file is empty.
+   */
+  [[nodiscard]] std::unique_ptr<deinit_t> init_append(int min_log_level, const std::string &log_file);
+  [[nodiscard]] std::unique_ptr<deinit_t> init_append(int min_log_level, const char *log_file);
+
+  /**
+   * @brief Initialize the logging system in append mode (filesystem path overload).
+   * @details Accepts a std::filesystem::path to correctly handle wide/UTF-8 paths on Windows.
+   */
+  [[nodiscard]] std::unique_ptr<deinit_t> init_append(int min_log_level, const std::filesystem::path &log_file);
 
   /**
    * @brief Setup AV logging.
@@ -67,6 +104,9 @@ namespace logging {
    * @param min_log_level The log level.
    */
   void setup_libdisplaydevice_logging(int min_log_level);
+
+  // Reapply log filters and subsystem logging based on a new minimum level.
+  void reconfigure_min_log_level(int min_log_level);
 
   /**
    * @brief Flush the log.
@@ -84,6 +124,27 @@ namespace logging {
    * @examples_end
    */
   void print_help(const char *name);
+
+  /**
+   * @brief Get the currently active log file path.
+   */
+  [[nodiscard]] std::filesystem::path current_log_file();
+
+  /**
+   * @brief Get the directory containing Sunshine log files (session folder or log file parent).
+   */
+  [[nodiscard]] std::filesystem::path log_directory();
+
+  /**
+   * @brief Get the session log directory when session logging is enabled.
+   */
+  [[nodiscard]] std::optional<std::filesystem::path> session_log_directory();
+
+  /**
+   * @brief List the most recent session logs stored in the log directory.
+   * @param max_sessions Maximum number of sessions to include.
+   */
+  [[nodiscard]] std::vector<std::filesystem::path> recent_session_logs(std::size_t max_sessions = 30);
 
   /**
    * @brief A helper class for tracking and logging numerical values across a period of time

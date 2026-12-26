@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <array>
 #include <optional>
 #include <string_view>
 
@@ -13,6 +14,10 @@
 #include <glad/gl.h>
 
 // local includes
+#include "dmabuf_surface.h"
+#if defined(__linux__)
+  #include "gpu_snapshot.h"
+#endif
 #include "misc.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -35,7 +40,14 @@ void free_frame(AVFrame *frame);
 using frame_t = util::safe_ptr<AVFrame, free_frame>;
 
 namespace gl {
-  extern GladGLContext ctx;
+  extern thread_local GladGLContext ctx;
+
+  // glEGLImageTargetTexture2DOES (GL_OES_EGL_image) is not part of desktop GL —
+  // it is a GLES extension that must be loaded manually via eglGetProcAddress.
+  // GLeglImageOES is typedef void* per the Khronos spec (gl.xml).
+  using PFNGLEGLIMAGETARGETTEXTURE2DOESPROC = void (*)(GLenum target, void *image);
+  PFNGLEGLIMAGETARGETTEXTURE2DOESPROC egl_image_target_texture_2d();
+
   void drain_errors(const std::string_view &prefix);
 
   class tex_t: public util::buffer_t<GLuint> {
@@ -227,15 +239,8 @@ namespace egl {
     }
   });
 
-  struct surface_descriptor_t {
-    int width;
-    int height;
-    int fds[4];
-    std::uint32_t fourcc;
-    std::uint64_t modifier;
-    std::uint32_t pitches[4];
-    std::uint32_t offsets[4];
-  };
+  /** Load the process-wide EGL dispatch table when platform initialization did not. */
+  bool ensure_loader();
 
   display_t make_display(std::variant<gbm::gbm_t::pointer, wl_display *, _XDisplay *> native_display);
   std::optional<ctx_t> make_ctx(display_t::pointer display);
@@ -245,6 +250,40 @@ namespace egl {
       display_t::pointer egl_display,
       const surface_descriptor_t &xrgb
     );
+
+  /** Upload a linear DMA-BUF through the CPU for explicitly compatible capture sources. */
+  std::optional<rgb_t>
+    upload_source(
+      display_t::pointer egl_display,
+      const surface_descriptor_t &xrgb
+    );
+
+#if defined(__linux__)
+  // A Vulkan encoder opens EGL on its selected DRM node only after direct import fails.
+  class snapshot_device_t {
+  public:
+    bool copy(gpu_snapshot_t &snapshot, const std::string &node, const surface_descriptor_t &source, const gpu_snapshot_t::import_t &import);
+
+  private:
+    std::chrono::steady_clock::time_point retry_after {};
+    file_t fd;
+    gbm::gbm_t gbm;
+    display_t display;
+  };
+#endif
+
+  // Keep the fallback state on the encoder/capture GL owner thread.
+  class rgb_import_t {
+  public:
+    std::optional<rgb_t> prepare(display_t::pointer display, gbm::device *device, const surface_descriptor_t &surface);
+
+  private:
+#if defined(__linux__)
+    gpu_snapshot_t snapshot;
+    bool snapshot_logged = false;
+    bool direct_logged = false;
+#endif
+  };
 
   rgb_t create_blank(platf::img_t &img);
 
@@ -266,8 +305,10 @@ namespace egl {
 
   class cursor_t: public platf::img_t {
   public:
-    int x, y;
-    int src_w, src_h;
+    int x;
+    int y;
+    int src_w;
+    int src_h;
 
     unsigned long serial;
 
@@ -282,19 +323,29 @@ namespace egl {
     }
 
     void reset() {
-      for (auto x = 0; x < 4; ++x) {
-        if (sd.fds[x] >= 0) {
-          close(sd.fds[x]);
-
-          sd.fds[x] = -1;
-        }
-      }
+      reset_surface(sd);
     }
 
     surface_descriptor_t sd;
+    std::string capture_render_device;
+    int capture_offset_x = 0;
+    int capture_offset_y = 0;
 
     // Increment sequence when new rgb_t needs to be created
     std::uint64_t sequence;
+
+    using gamma_lut_t = std::vector<std::array<std::uint16_t, 3>>;
+    std::shared_ptr<const gamma_lut_t> crtc_gamma_lut;
+    std::uint64_t crtc_gamma_lut_serial {};
+
+    // Frame is vertically flipped (GL convention)
+    bool y_invert {false};
+
+    // PipeWire metadata
+    std::optional<uint64_t> pts;
+    std::optional<uint64_t> seq;
+    std::optional<bool> pw_damage;
+    std::optional<uint32_t> pw_flags;
   };
 
   class sws_t {
@@ -312,10 +363,12 @@ namespace egl {
     void load_vram(img_descriptor_t &img, int offset_x, int offset_y, int texture);
 
     void apply_colorspace(const video::sunshine_colorspace_t &colorspace);
+    void apply_output_lut(const std::shared_ptr<const img_descriptor_t::gamma_lut_t> &lut, std::uint64_t serial);
 
     // The first texture is the monitor image.
     // The second texture is the cursor image
     gl::tex_t tex;
+    gl::tex_t output_lut;
 
     // The cursor image will be blended into this framebuffer
     gl::frame_buf_t cursor_framebuffer;
@@ -325,15 +378,19 @@ namespace egl {
     gl::program_t program[3];
     gl::buffer_t color_matrix;
 
-    int out_width, out_height;
-    int in_width, in_height;
-    int offsetX, offsetY;
+    int out_width;
+    int out_height;
+    int in_width;
+    int in_height;
+    int offsetX;
+    int offsetY;
 
     // Pointer to the texture to be converted to nv12
     int loaded_texture;
 
     // Store latest cursor for load_vram
     std::uint64_t serial;
+    std::uint64_t output_lut_serial;
   };
 
   bool fail();

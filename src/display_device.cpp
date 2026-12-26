@@ -4,117 +4,30 @@
  */
 // header include
 #include "display_device.h"
+#include "display_device_policy.h"
+#include "framegen_policy.h"
 
 // lib includes
 #include <boost/algorithm/string.hpp>
-#include <display_device/audio_context_interface.h>
-#include <display_device/file_settings_persistence.h>
 #include <display_device/json.h>
-#include <display_device/retry_scheduler.h>
-#include <display_device/settings_manager_interface.h>
-#include <mutex>
-#include <numeric>
 #include <regex>
 
 // local includes
-#include "audio.h"
 #include "platform/common.h"
 #include "rtsp.h"
 
-// platform-specific includes
+// No direct helper calls here; this unit now focuses on parsing and small conveniences.
 #ifdef _WIN32
-  #include <display_device/windows/settings_manager.h>
+  #include "platform/windows/misc.h"
+
   #include <display_device/windows/win_api_layer.h>
+  #include <display_device/windows/win_api_recovery.h>
   #include <display_device/windows/win_display_device.h>
+  #include "platform/windows/virtual_display.h"
 #endif
 
 namespace display_device {
   namespace {
-    constexpr std::chrono::milliseconds DEFAULT_RETRY_INTERVAL {5000};
-
-    /**
-     * @brief A global for the settings manager interface and other settings whose lifetime is managed by `display_device::init(...)`.
-     */
-    struct {
-      std::mutex mutex {};
-      std::chrono::milliseconds config_revert_delay {0};
-      std::unique_ptr<RetryScheduler<SettingsManagerInterface>> sm_instance {nullptr};
-    } DD_DATA;
-
-    /**
-     * @brief Helper class for capturing audio context when the API demands it.
-     *
-     * The capture is needed to be done in case some of the displays are going
-     * to be deactivated before the stream starts. In this case the audio context
-     * will be captured for this display and can be restored once it is turned back.
-     */
-    class sunshine_audio_context_t: public AudioContextInterface {
-    public:
-      [[nodiscard]] bool capture() override {
-        return context_scheduler.execute([](auto &audio_context) {
-          // Explicitly releasing the context first in case it was not release yet so that it can be potentially cleaned up.
-          audio_context = boost::none;
-          audio_context = audio_context_t {};
-
-          // Always say that we have captured it successfully as otherwise the settings change procedure will be aborted.
-          return true;
-        });
-      }
-
-      [[nodiscard]] bool isCaptured() const override {
-        return context_scheduler.execute([](const auto &audio_context) {
-          if (audio_context) {
-            // In case we still have context we need to check whether it was released or not.
-            // If it was released we can pretend that we no longer have it as it will be immediately cleaned up in `capture` method before we acquire new context.
-            return !audio_context->released;
-          }
-
-          return false;
-        });
-      }
-
-      void release() override {
-        context_scheduler.schedule([](auto &audio_context, auto &stop_token) {
-          if (audio_context) {
-            audio_context->released = true;
-
-            const auto *audio_ctx_ptr = audio_context->audio_ctx_ref.get();
-            if (audio_ctx_ptr && !audio::is_audio_ctx_sink_available(*audio_ctx_ptr) && audio_context->retry_counter > 0) {
-              // It is possible that the audio sink is not immediately available after the display is turned on.
-              // Therefore, we will hold on to the audio context a little longer, until it is either available
-              // or we time out.
-              --audio_context->retry_counter;
-              return;
-            }
-          }
-
-          audio_context = boost::none;
-          stop_token.requestStop();
-        },
-                                   SchedulerOptions {.m_sleep_durations = {2s}});
-      }
-
-    private:
-      struct audio_context_t {
-        /**
-         * @brief A reference to the audio context that will automatically extend the audio session.
-         * @note It is auto-initialized here for convenience.
-         */
-        decltype(audio::get_audio_ctx_ref()) audio_ctx_ref {audio::get_audio_ctx_ref()};
-
-        /**
-         * @brief Will be set to true if the capture was released, but we still have to keep the context around, because the device is not available.
-         */
-        bool released {false};
-
-        /**
-         * @brief How many times to check if the audio sink is available before giving up.
-         */
-        int retry_counter {15};
-      };
-
-      RetryScheduler<boost::optional<audio_context_t>> context_scheduler {std::make_unique<boost::optional<audio_context_t>>(boost::none)};
-    };
 
     /**
      * @brief Convert string to unsigned int.
@@ -127,7 +40,7 @@ namespace display_device {
       if (result > std::numeric_limits<unsigned int>::max()) {
         throw std::out_of_range("stou");
       }
-      return result;
+      return (int) result;
     }
 
     /**
@@ -149,7 +62,10 @@ namespace display_device {
      * @examples_end
      */
     bool parse_resolution_string(const std::string &input, std::optional<Resolution> &output) {
-      const std::string trimmed_input {boost::algorithm::trim_copy(input)};
+      std::string normalized_input {boost::algorithm::trim_copy(input)};
+      boost::algorithm::replace_all(normalized_input, "×", "x");
+
+      const std::string &trimmed_input = normalized_input;
       const std::regex resolution_regex {R"(^(\d+)x(\d+)$)"};
 
       if (std::smatch match; std::regex_match(trimmed_input, match, resolution_regex)) {
@@ -269,7 +185,7 @@ namespace display_device {
      * const auto device_prep_option = parse_device_prep_option(video_config);
      * @examples_end
      */
-    std::optional<SingleDisplayConfiguration::DevicePreparation> parse_device_prep_option(const config::video_t &video_config) {
+    [[maybe_unused]] std::optional<SingleDisplayConfiguration::DevicePreparation> parse_device_prep_option(const config::video_t &video_config) {
       using enum config::video_t::dd_t::config_option_e;
       using enum SingleDisplayConfiguration::DevicePreparation;
 
@@ -304,15 +220,45 @@ namespace display_device {
      * const bool success = parse_resolution_option(video_config, *launch_session, config);
      * @examples_end
      */
-    bool parse_resolution_option(const config::video_t &video_config, const rtsp_stream::launch_session_t &session, SingleDisplayConfiguration &config) {
+    [[maybe_unused]] bool parse_resolution_option(const config::video_t &video_config, const rtsp_stream::launch_session_t &session, SingleDisplayConfiguration &config) {
       using resolution_option_e = config::video_t::dd_t::resolution_option_e;
+
+      // An explicit launch resolution override takes highest priority.
+      if (session.resolution_override) {
+        if (session.resolution_override->width > 0 && session.resolution_override->height > 0) {
+          config.m_resolution = Resolution {
+            static_cast<unsigned int>(session.resolution_override->width),
+            static_cast<unsigned int>(session.resolution_override->height)
+          };
+          BOOST_LOG(debug) << "Using launch resolution override for resolution: "
+                           << session.resolution_override->width << "x" << session.resolution_override->height;
+        } else {
+          BOOST_LOG(error) << "Launch resolution override is invalid: "
+                           << session.resolution_override->width << "x" << session.resolution_override->height;
+          return false;
+        }
+        return true;
+      }
+
+      // Client display_mode override takes highest priority after launch overrides.
+      if (session.client_display_mode_override) {
+        if (session.width >= 0 && session.height >= 0) {
+          config.m_resolution = Resolution {
+            static_cast<unsigned int>(session.width),
+            static_cast<unsigned int>(session.height)
+          };
+          BOOST_LOG(debug) << "Using client display mode override for resolution: " << session.width << "x" << session.height;
+        } else {
+          BOOST_LOG(error) << "Resolution provided by client display mode override is invalid: " << session.width << "x" << session.height;
+          return false;
+        }
+        return true;
+      }
 
       switch (video_config.dd.resolution_option) {
         case resolution_option_e::automatic:
           {
-            if (!session.enable_sops) {
-              BOOST_LOG(warning) << R"(Sunshine is configured to change resolution automatically, but the "Optimize game settings" is not set in the client! Resolution will not be changed.)";
-            } else if (session.width >= 0 && session.height >= 0) {
+            if (session.width >= 0 && session.height >= 0) {
               config.m_resolution = Resolution {
                 static_cast<unsigned int>(session.width),
                 static_cast<unsigned int>(session.height)
@@ -325,18 +271,14 @@ namespace display_device {
           }
         case resolution_option_e::manual:
           {
-            if (!session.enable_sops) {
-              BOOST_LOG(warning) << R"(Sunshine is configured to change resolution manually, but the "Optimize game settings" is not set in the client! Resolution will not be changed.)";
-            } else {
-              if (!parse_resolution_string(video_config.dd.manual_resolution, config.m_resolution)) {
-                BOOST_LOG(error) << "Failed to parse manual resolution string!";
-                return false;
-              }
+            if (!parse_resolution_string(video_config.dd.manual_resolution, config.m_resolution)) {
+              BOOST_LOG(error) << "Failed to parse manual resolution string!";
+              return false;
+            }
 
-              if (!config.m_resolution) {
-                BOOST_LOG(error) << "Manual resolution must be specified!";
-                return false;
-              }
+            if (!config.m_resolution) {
+              BOOST_LOG(error) << "Manual resolution must be specified!";
+              return false;
             }
             break;
           }
@@ -362,21 +304,31 @@ namespace display_device {
      * const bool success = parse_refresh_rate_option(video_config, *launch_session, config);
      * @examples_end
      */
-    bool parse_refresh_rate_option(const config::video_t &video_config, const rtsp_stream::launch_session_t &session, SingleDisplayConfiguration &config) {
+    [[maybe_unused]] bool parse_refresh_rate_option(const config::video_t &video_config, const rtsp_stream::launch_session_t &session, SingleDisplayConfiguration &config) {
       using refresh_rate_option_e = config::video_t::dd_t::refresh_rate_option_e;
+
+      // Client display_mode override takes highest priority
+      if (session.client_display_mode_override) {
+        const auto target_millihz = rtsp_stream::effective_display_refresh_millihz(session);
+        if (target_millihz > 0) {
+          config.m_refresh_rate = Rational {target_millihz, 1000u};
+          BOOST_LOG(debug) << "Using client display mode override for refresh rate: "
+                           << (static_cast<double>(target_millihz) / 1000.0) << " Hz";
+        } else {
+          BOOST_LOG(error) << "Refresh value provided by client display mode override is invalid.";
+          return false;
+        }
+        return true;
+      }
 
       switch (video_config.dd.refresh_rate_option) {
         case refresh_rate_option_e::automatic:
           {
-            if (session.fps >= 0) {
-              // The client FPS is provided in millihertz (FPS * 1000) to support fractional refresh rates.
-              // Reduce the fraction (e.g. 60000/1000 -> 60/1), so that the value stays comparable with the
-              // integer FPS values that are used for display mode remapping.
-              const auto fps_millihertz {static_cast<unsigned int>(session.fps)};
-              const auto divisor {std::gcd(fps_millihertz, 1000U)};
-              config.m_refresh_rate = Rational {fps_millihertz / divisor, 1000U / divisor};
+            const auto target_millihz = rtsp_stream::effective_display_refresh_millihz(session);
+            if (target_millihz > 0) {
+              config.m_refresh_rate = Rational {target_millihz, 1000u};
             } else {
-              BOOST_LOG(error) << "FPS value provided by client session config is invalid: " << session.fps;
+              BOOST_LOG(error) << "Refresh value provided by client session config is invalid.";
               return false;
             }
             break;
@@ -392,6 +344,15 @@ namespace display_device {
               BOOST_LOG(error) << "Manual refresh rate must be specified!";
               return false;
             }
+            break;
+          }
+        case refresh_rate_option_e::prefer_highest:
+          {
+            // Hint to Windows to pick the highest available refresh rate for the mode.
+            // Strategy: request an unrealistically high refresh rate (e.g. 10000 Hz),
+            // and with SDC_ALLOW_CHANGES the OS will clamp to the closest supported value,
+            // which for an oversized request resolves to the maximum available.
+            config.m_refresh_rate = Rational {10000u, 1u};
             break;
           }
         case refresh_rate_option_e::disabled:
@@ -414,12 +375,21 @@ namespace display_device {
      * const auto hdr_option = parse_hdr_option(video_config, *launch_session);
      * @examples_end
      */
-    std::optional<HdrState> parse_hdr_option(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
+    [[maybe_unused]] std::optional<HdrState> parse_hdr_option(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
       using hdr_option_e = config::video_t::dd_t::hdr_option_e;
+
+      if (rtsp_stream::rtx_hdr_enabled(video_config)) {
+        BOOST_LOG(info) << "RTX HDR: enabled for this app; forcing the source display to SDR so Vibepollo does not enable host HDR.";
+        return HdrState::Disabled;
+      }
+
+      if (video_config.dd.wa.dummy_plug_hdr10) {
+        return HdrState::Enabled;
+      }
 
       switch (video_config.dd.hdr_option) {
         case hdr_option_e::automatic:
-          return session.enable_hdr ? HdrState::Enabled : HdrState::Disabled;
+          return rtsp_stream::effective_hdr_requested(session) ? HdrState::Enabled : HdrState::Disabled;
         case hdr_option_e::disabled:
           break;
       }
@@ -526,7 +496,13 @@ namespace display_device {
      * const bool success = remap_display_mode_if_needed(video_config, *launch_session, config);
      * @examples_end
      */
-    bool remap_display_mode_if_needed(const config::video_t &video_config, const rtsp_stream::launch_session_t &session, SingleDisplayConfiguration &config) {
+    [[maybe_unused]] bool remap_display_mode_if_needed(const config::video_t &video_config, const rtsp_stream::launch_session_t &session, SingleDisplayConfiguration &config) {
+      // Client display_mode override takes highest priority - skip remapping
+      if (session.client_display_mode_override) {
+        BOOST_LOG(debug) << "Skipping display mode remapping because client has display mode override active.";
+        return true;
+      }
+
       const auto remapping_type {determine_remapping_type(video_config)};
       if (!remapping_type) {
         return true;
@@ -578,12 +554,6 @@ namespace display_device {
           return false;
         }
 
-        if (!session.enable_sops && (parsed_entry->requested_resolution || parsed_entry->final_resolution)) {
-          BOOST_LOG(warning) << R"(Skipping remapping entry, because the "Optimize game settings" is not set in the client! Entry:\n)"
-                             << entry_to_string(entry);
-          continue;
-        }
-
         // Note: at this point config should already have parsed resolution set.
         if (parsed_entry->requested_resolution && parsed_entry->requested_resolution != config.m_resolution) {
           BOOST_LOG(verbose) << "Skipping remapping because requested resolutions do not match! Entry:\n"
@@ -612,253 +582,395 @@ namespace display_device {
       return true;
     }
 
-    /**
-     * @brief Construct a settings manager interface to manage display device settings.
-     * @param persistence_filepath File location for saving persistent state.
-     * @param video_config User's video related configuration.
-     * @return An interface or nullptr if the OS does not support the interface.
-     */
-    std::unique_ptr<SettingsManagerInterface> make_settings_manager([[maybe_unused]] const std::filesystem::path &persistence_filepath, [[maybe_unused]] const config::video_t &video_config) {
-#ifdef _WIN32
-      return std::make_unique<SettingsManager>(
-        std::make_shared<WinDisplayDevice>(std::make_shared<WinApiLayer>()),
-        std::make_shared<sunshine_audio_context_t>(),
-        std::make_unique<PersistentState>(
-          std::make_shared<FileSettingsPersistence>(persistence_filepath)
-        ),
-        WinWorkarounds {
-          .m_hdr_blank_delay = video_config.dd.wa.hdr_toggle_delay != std::chrono::milliseconds::zero() ? std::make_optional(video_config.dd.wa.hdr_toggle_delay) : std::nullopt
-        }
-      );
-#else
-      return nullptr;
-#endif
-    }
-
-    /**
-     * @brief Defines the "revert config" algorithms.
-     */
-    enum class revert_option_e {
-      try_once,  ///< Try reverting once and then abort.
-      try_indefinitely,  ///< Keep trying to revert indefinitely.
-      try_indefinitely_with_delay  ///< Keep trying to revert indefinitely, but delay the first try by some amount of time.
-    };
-
-    /**
-     * @brief Reverts the configuration based on the provided option.
-     * @note This is function does not lock mutex.
-     */
-    void revert_configuration_unlocked(const revert_option_e option) {
-      if (!DD_DATA.sm_instance) {
-        // Platform is not supported, nothing to do.
-        return;
-      }
-
-      // Note: by default the executor function is immediately executed in the calling thread. With delay, we want to avoid that.
-      SchedulerOptions scheduler_option {.m_sleep_durations = {DEFAULT_RETRY_INTERVAL}};
-      if (option == revert_option_e::try_indefinitely_with_delay && DD_DATA.config_revert_delay > std::chrono::milliseconds::zero()) {
-        scheduler_option.m_sleep_durations = {DD_DATA.config_revert_delay, DEFAULT_RETRY_INTERVAL};
-        scheduler_option.m_execution = SchedulerOptions::Execution::ScheduledOnly;
-      }
-
-      DD_DATA.sm_instance->schedule([try_once = (option == revert_option_e::try_once), tried_out_devices = std::set<std::string> {}](auto &settings_iface, auto &stop_token) mutable {
-        if (try_once) {
-          std::ignore = settings_iface.revertSettings();
-          stop_token.requestStop();
-          return;
-        }
-
-        auto available_devices {[&settings_iface]() {
-          const auto devices {settings_iface.enumAvailableDevices()};
-          std::set<std::string> parsed_devices;
-
-          std::transform(
-            std::begin(devices),
-            std::end(devices),
-            std::inserter(parsed_devices, std::end(parsed_devices)),
-            [](const auto &device) {
-              return device.m_device_id + " - " + device.m_friendly_name;
-            }
-          );
-
-          return parsed_devices;
-        }()};
-        if (available_devices == tried_out_devices) {
-          BOOST_LOG(debug) << "Skipping reverting configuration, because no newly added/removed devices were detected since last check. Currently available devices:\n"
-                           << toJson(available_devices);
-          return;
-        }
-
-        using enum SettingsManagerInterface::RevertResult;
-        if (const auto result {settings_iface.revertSettings()}; result == Ok) {
-          stop_token.requestStop();
-          return;
-        } else if (result == ApiTemporarilyUnavailable) {
-          // Do nothing and retry next time
-          return;
-        }
-
-        // If we have failed to revert settings then we will try to do it next time only if a device was added/removed
-        BOOST_LOG(warning) << "Failed to revert display device configuration (will retry once devices are added or removed). Enabling all of the available devices:\n"
-                           << toJson(available_devices);
-        tried_out_devices.swap(available_devices);
-      },
-                                    scheduler_option);
-    }
+    // All non-helper scheduling and platform display APIs are removed. We route exclusively
+    // through the Windows display helper (no-ops on other platforms).
   }  // namespace
 
-  std::unique_ptr<platf::deinit_t> init(const std::filesystem::path &persistence_filepath, const config::video_t &video_config) {
-    std::lock_guard lock {DD_DATA.mutex};
-    // We can support re-init without any issues, however we should make sure to clean up first!
-    if (video_config.dd.configuration_option == config::video_t::dd_t::config_option_e::disabled) {
-      if (!persistence_filepath.empty() && std::filesystem::exists(persistence_filepath)) {
-        std::filesystem::remove(persistence_filepath);
-      }
-    } else {
-      revert_configuration_unlocked(revert_option_e::try_once);
+  // Old in-process API removed: no init/apply/revert/enumeration here.
+
+#ifdef _WIN32
+  static bool iequals(const std::string &a, const std::string &b) {
+    if (a.size() != b.size()) {
+      return false;
     }
-    DD_DATA.config_revert_delay = video_config.dd.config_revert_delay;
-    DD_DATA.sm_instance = nullptr;
-
-    // If we fail to create settings manager, this means platform is not supported, and
-    // we will need to provided error-free pass-trough in other methods
-    if (auto settings_manager {make_settings_manager(persistence_filepath, video_config)}) {
-      DD_DATA.sm_instance = std::make_unique<RetryScheduler<SettingsManagerInterface>>(std::move(settings_manager));
-
-      const auto available_devices {DD_DATA.sm_instance->execute([](auto &settings_iface) {
-        return settings_iface.enumAvailableDevices();
-      })};
-      BOOST_LOG(info) << "Currently available display devices:\n"
-                      << toJson(available_devices);
-
-      // In case we have failed to revert configuration before shutting down, we should
-      // do it now.
-      revert_configuration_unlocked(revert_option_e::try_indefinitely);
-    }
-
-    class deinit_t: public platf::deinit_t {
-    public:
-      ~deinit_t() override {
-        std::lock_guard lock {DD_DATA.mutex};
-        try {
-          // This may throw if used incorrectly. At the moment this will not happen, however
-          // in case some unforeseen changes are made that could raise an exception,
-          // we definitely don't want this to happen in destructor. Especially in the
-          // deinit_t where the outcome does not really matter.
-          revert_configuration_unlocked(revert_option_e::try_once);
-        } catch (std::exception &err) {
-          BOOST_LOG(fatal) << err.what();
-        }
-
-        DD_DATA.sm_instance = nullptr;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+        return false;
       }
-    };
-
-    return std::make_unique<deinit_t>();
+    }
+    return true;
   }
 
-  std::string map_output_name(const std::string &output_name) {
-    std::lock_guard lock {DD_DATA.mutex};
-    if (!DD_DATA.sm_instance) {
-      // Fallback to giving back the output name if the platform is not supported.
+  [[maybe_unused]] static std::string resolve_device_id(const std::string &output_name) {
+    if (output_name.empty()) {
       return output_name;
     }
 
-    return DD_DATA.sm_instance->execute([&output_name](auto &settings_iface) {
-      return settings_iface.getDisplayName(output_name);
-    });
-  }
+    try {
+      auto api = std::make_shared<display_device::WinApiLayer>();
+      display_device::WinDisplayDevice dd(api);
+      const auto devices = dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal);
 
-  std::string map_display_name(const std::string &display_name) {
-    std::lock_guard lock { DD_DATA.mutex };
-    if (!DD_DATA.sm_instance) {
-      return {};
+      for (const auto &d : devices) {
+        if (d.m_device_id.empty()) {
+          continue;
+        }
+
+        if (iequals(d.m_device_id, output_name) ||
+            (!d.m_display_name.empty() && iequals(d.m_display_name, output_name)) ||
+            (!d.m_friendly_name.empty() && iequals(d.m_friendly_name, output_name))) {
+          return d.m_device_id;
+        }
+      }
+    } catch (...) {
     }
 
-    const auto available_devices { DD_DATA.sm_instance->execute([](auto &settings_iface) { return settings_iface.enumAvailableDevices(); }) };
+    return output_name;
+  }
+#else
+  [[maybe_unused]] static std::string resolve_device_id(const std::string &output_name) {
+    return output_name;
+  }
+#endif
 
-    for (auto &i : available_devices) {
-      if (i.m_display_name == display_name) {
-        return i.m_device_id;
+  std::optional<std::string> active_display_name_for_device_id(const std::string &device_id) {
+#ifdef _WIN32
+    if (!device_id.empty()) {
+      try {
+        auto api = std::make_shared<display_device::WinApiLayer>();
+        display_device::WinDisplayDevice dd(api);
+        const auto display_name = dd.getDisplayName(device_id);
+        if (!display_name.empty()) {
+          return display_name;
+        }
+      } catch (...) {
+        // A missing or unqueryable exact device cannot establish capture readiness.
       }
     }
-
-    return {};
+#else
+    (void) device_id;
+#endif
+    return std::nullopt;
   }
 
-  void configure_display(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
-    const auto result { parse_configuration(video_config, session) };
-    if (const auto *parsed_config { std::get_if<SingleDisplayConfiguration>(&result) }; parsed_config) {
-      configure_display(*parsed_config);
-      return;
-    }
-
-    if (const auto *disabled {std::get_if<configuration_disabled_tag_t>(&result)}; disabled) {
-      revert_configuration();
-      return;
-    }
-
-    // Error already logged for failed_to_parse_tag_t case, and we also don't
-    // want to revert active configuration in case we have any
-  }
-
-  void configure_display(const SingleDisplayConfiguration &config) {
-    std::lock_guard lock {DD_DATA.mutex};
-    if (!DD_DATA.sm_instance) {
-      // Platform is not supported, nothing to do.
-      return;
-    }
-
-    DD_DATA.sm_instance->schedule([config](auto &settings_iface, auto &stop_token) {
-      // We only want to keep retrying in case of a transient errors.
-      // In other cases, when we either fail or succeed we just want to stop...
-      if (settings_iface.applySettings(config) != SettingsManagerInterface::ApplyResult::ApiTemporarilyUnavailable) {
-        stop_token.requestStop();
+  std::string map_output_name(const std::string &output_name) {
+#ifdef _WIN32
+    try {
+      if (output_name.empty()) {
+        return output_name;
       }
-    },
-                                  {.m_sleep_durations = {DEFAULT_RETRY_INTERVAL}});
+
+      // If caller already provided a Windows logical display name, return it.
+      // These are of the form "\\.\\DISPLAY#".
+      const auto is_win_display_name = [&]() -> bool {
+        // Minimal check: begins with \\.\DISPLAY (case-insensitive)
+        static const std::string prefix = "\\\\.\\DISPLAY";
+        if (output_name.size() < prefix.size()) {
+          return false;
+        }
+        for (size_t i = 0; i < prefix.size(); ++i) {
+          if (std::tolower((unsigned char) output_name[i]) != std::tolower((unsigned char) prefix[i])) {
+            return false;
+          }
+        }
+        return true;
+      }();
+      if (is_win_display_name) {
+        return output_name;
+      }
+
+      // Otherwise try to map any provided identifier (device_id, friendly name, or display name)
+      // to the Windows logical display name using libdisplaydevice enumeration.
+      auto api = std::make_shared<display_device::WinApiLayer>();
+      display_device::WinDisplayDevice dd(api);
+      const auto devices = dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal);
+
+      auto equals_ci = [](const std::string &a, const std::string &b) {
+        if (a.size() != b.size()) {
+          return false;
+        }
+        for (size_t i = 0; i < a.size(); ++i) {
+          if (std::tolower((unsigned char) a[i]) != std::tolower((unsigned char) b[i])) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      for (const auto &d : devices) {
+        // Match against device_id (preferred), display_name, or friendly_name
+        if ((!d.m_device_id.empty() && equals_ci(d.m_device_id, output_name)) ||
+            (!d.m_display_name.empty() && equals_ci(d.m_display_name, output_name)) ||
+            (!d.m_friendly_name.empty() && equals_ci(d.m_friendly_name, output_name))) {
+          if (!d.m_display_name.empty()) {
+            return d.m_display_name;  // Return logical name consumable by DXGI
+          }
+          break;
+        }
+      }
+
+      // Fallback to original if not found
+      return output_name;
+    } catch (...) {
+      // If enumeration fails for any reason, fall back to the provided value.
+      return output_name;
+    }
+#else
+    // Non-Windows: no mapping needed
+    return output_name;
+#endif
   }
 
-  void revert_configuration() {
-    std::lock_guard lock {DD_DATA.mutex};
-    revert_configuration_unlocked(revert_option_e::try_indefinitely_with_delay);
+  output_state_e get_output_state(const std::string &output_name) {
+#ifdef _WIN32
+    try {
+      // libdisplaydevice returns an empty list when QueryDisplayConfig fails.
+      // Observe that query in the same enumeration so a transient failure is
+      // not mistaken for a missing selection and replaced with a new VDD.
+      struct EnumerationApi: WinApiLayer {
+        mutable bool query_available = false;
+
+        std::optional<PathAndModeData> queryDisplayConfig(QueryType type) const override {
+          auto result = WinApiLayer::queryDisplayConfig(type);
+          query_available = result.has_value();
+          return result;
+        }
+      };
+      DisplayRecoveryBehaviorGuard guard(DisplayRecoveryBehavior::Skip);
+      auto api = std::make_shared<EnumerationApi>();
+      WinDisplayDevice dd(api);
+      const auto devices = dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal);
+      if (!api->query_available) {
+        return output_state_e::unknown;
+      }
+
+      const auto active_state = [](const EnumeratedDevice &device) {
+        return platf::configured_capture_adapter_has_output({device.m_display_name}) ?
+                 output_state_e::active : output_state_e::adapter_mismatch;
+      };
+      for (const auto &device : devices) {
+        if (output_name.empty()) {
+          if (!device.m_display_name.empty() && device.m_info && device.m_info->m_primary) {
+            return active_state(device);
+          }
+        } else if ((!device.m_device_id.empty() && boost::iequals(device.m_device_id, output_name)) ||
+                   (!device.m_display_name.empty() && boost::iequals(device.m_display_name, output_name)) ||
+                   (!device.m_friendly_name.empty() && boost::iequals(device.m_friendly_name, output_name))) {
+          return device.m_display_name.empty() ? output_state_e::inactive : active_state(device);
+        }
+      }
+      return output_state_e::missing;
+    } catch (...) {
+      return output_state_e::unknown;
+    }
+#else
+    (void) output_name;
+    return output_state_e::unknown;
+#endif
   }
 
-  bool reset_persistence() {
-    std::lock_guard lock {DD_DATA.mutex};
-    if (!DD_DATA.sm_instance) {
-      // Platform is not supported, assume success.
+  bool output_exists(const std::string &output_name) {
+#ifdef _WIN32
+    if (output_name.empty()) {
       return true;
     }
 
-    return DD_DATA.sm_instance->execute([](auto &settings_iface, auto &stop_token) {
-      // Whatever the outcome is we want to stop interfering with the user,
-      // so any schedulers need to be stopped.
-      stop_token.requestStop();
-      return settings_iface.resetPersistence();
-    });
+    try {
+      auto api = std::make_shared<display_device::WinApiLayer>();
+      display_device::WinDisplayDevice dd(api);
+      const auto devices = dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal);
+
+      auto equals_ci = [](const std::string &a, const std::string &b) {
+        if (a.size() != b.size()) {
+          return false;
+        }
+        for (size_t i = 0; i < a.size(); ++i) {
+          if (std::tolower((unsigned char) a[i]) != std::tolower((unsigned char) b[i])) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      for (const auto &d : devices) {
+        if ((!d.m_device_id.empty() && equals_ci(d.m_device_id, output_name)) ||
+            (!d.m_display_name.empty() && equals_ci(d.m_display_name, output_name)) ||
+            (!d.m_friendly_name.empty() && equals_ci(d.m_friendly_name, output_name))) {
+          return true;
+        }
+      }
+
+      return false;
+    } catch (...) {
+      // Avoid false negatives if enumeration fails; assume the display may exist.
+      return true;
+    }
+#else
+    (void) output_name;
+    return true;
+#endif
   }
 
-  EnumeratedDeviceList enumerate_devices() {
-    std::lock_guard lock {DD_DATA.mutex};
-    if (!DD_DATA.sm_instance) {
-      // Platform is not supported.
-      return {};
+  bool output_is_active(const std::string &output_name) {
+#ifdef _WIN32
+    if (output_name.empty()) {
+      return true;
     }
 
-    return DD_DATA.sm_instance->execute([](auto &settings_iface) {
-      return settings_iface.enumAvailableDevices();
-    });
+    try {
+      auto api = std::make_shared<display_device::WinApiLayer>();
+      display_device::WinDisplayDevice dd(api);
+      const auto devices = dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal);
+
+      auto equals_ci = [](const std::string &a, const std::string &b) {
+        if (a.size() != b.size()) {
+          return false;
+        }
+        for (size_t i = 0; i < a.size(); ++i) {
+          if (std::tolower((unsigned char) a[i]) != std::tolower((unsigned char) b[i])) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      for (const auto &d : devices) {
+        if ((!d.m_device_id.empty() && equals_ci(d.m_device_id, output_name)) ||
+            (!d.m_display_name.empty() && equals_ci(d.m_display_name, output_name)) ||
+            (!d.m_friendly_name.empty() && equals_ci(d.m_friendly_name, output_name))) {
+          return !d.m_display_name.empty();
+        }
+      }
+
+      return false;
+    } catch (...) {
+      // Avoid false negatives if enumeration fails; assume the display may be active.
+      return true;
+    }
+#else
+    (void) output_name;
+    return true;
+#endif
+  }
+
+  namespace {
+    policy::video_config_t to_policy_config(const config::video_t &video_config) {
+      policy::video_config_t result {};
+      result.output_name = config::get_active_output_name();
+      result.rtx_hdr_enabled = rtsp_stream::rtx_hdr_enabled(video_config);
+      result.dd.wa.dummy_plug_hdr10 = video_config.dd.wa.dummy_plug_hdr10;
+      result.dd.configuration_option = static_cast<policy::video_config_t::dd_t::config_option_e>(video_config.dd.configuration_option);
+      result.dd.resolution_option = static_cast<policy::video_config_t::dd_t::resolution_option_e>(video_config.dd.resolution_option);
+      result.dd.manual_resolution = video_config.dd.manual_resolution;
+      result.dd.refresh_rate_option = static_cast<policy::video_config_t::dd_t::refresh_rate_option_e>(video_config.dd.refresh_rate_option);
+      result.dd.manual_refresh_rate = video_config.dd.manual_refresh_rate;
+      result.dd.hdr_option = static_cast<policy::video_config_t::dd_t::hdr_option_e>(video_config.dd.hdr_option);
+      const auto copy_entries = [](const auto &source, auto &destination) {
+        for (const auto &entry : source) destination.push_back({entry.requested_resolution, entry.requested_fps, entry.final_resolution, entry.final_refresh_rate});
+      };
+      copy_entries(video_config.dd.mode_remapping.mixed, result.dd.mode_remapping.mixed);
+      copy_entries(video_config.dd.mode_remapping.resolution_only, result.dd.mode_remapping.resolution_only);
+      copy_entries(video_config.dd.mode_remapping.refresh_rate_only, result.dd.mode_remapping.refresh_rate_only);
+      return result;
+    }
+
+    policy::session_t to_policy_session(const rtsp_stream::launch_session_t &session) {
+      policy::session_t result {
+        .width = session.width, .height = session.height, .fps = session.fps,
+        .stream_fps_millihz = framegen::normalize_refresh_millihz(session.fps),
+        .enable_hdr = session.enable_hdr, .prefer_sdr_10bit = session.prefer_sdr_10bit, .force_sdr = session.force_sdr,
+        .client_display_mode_override = session.client_display_mode_override,
+        // Keep the explicit client mode separate from automatic refresh
+        // promotion so it can retain priority over frame-generation policy.
+        .client_display_refresh_millihz = session.client_display_refresh_millihz,
+        .framegen_refresh_rate = session.framegen_refresh_rate,
+        .framegen_refresh_millihz = session.framegen_refresh_millihz,
+      };
+      if (session.resolution_override) result.resolution_override = {{session.resolution_override->width, session.resolution_override->height}};
+      return result;
+    }
+  }  // namespace
+
+  bool refresh_rate_override_active(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
+    return policy::refresh_rate_override_active(to_policy_config(video_config), to_policy_session(session));
+
+#if 0
+    using refresh_rate_option_e = config::video_t::dd_t::refresh_rate_option_e;
+    if (video_config.dd.refresh_rate_option == refresh_rate_option_e::manual) {
+      return true;
+    }
+
+    if (session.client_display_mode_override) {
+      return false;
+    }
+
+    const auto remapping_type = determine_remapping_type(video_config);
+    if (!remapping_type || !is_fps_mapped(*remapping_type)) {
+      return false;
+    }
+
+    const auto &remapping_list {[&]() {
+      using enum remapping_type_e;
+      switch (*remapping_type) {
+        case resolution_only:
+          return video_config.dd.mode_remapping.resolution_only;
+        case refresh_rate_only:
+          return video_config.dd.mode_remapping.refresh_rate_only;
+        case mixed:
+        default:
+          return video_config.dd.mode_remapping.mixed;
+      }
+    }()};
+
+    if (remapping_list.empty()) {
+      return false;
+    }
+
+    const auto target_millihz = rtsp_stream::effective_display_refresh_millihz(session);
+    if (target_millihz == 0) {
+      return false;
+    }
+    const FloatingPoint requested_fps = Rational {target_millihz, 1000u};
+
+    for (const auto &entry : remapping_list) {
+      const auto parsed_entry {parse_remapping_entry(entry, *remapping_type)};
+      if (!parsed_entry) {
+        return false;
+      }
+      if (!parsed_entry->final_refresh_rate) {
+        continue;
+      }
+      if (parsed_entry->requested_fps && parsed_entry->requested_fps != requested_fps) {
+        continue;
+      }
+      return true;
+    }
+
+    return false;
+#endif
   }
 
   std::variant<failed_to_parse_tag_t, configuration_disabled_tag_t, SingleDisplayConfiguration> parse_configuration(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
+    const auto parsed = policy::parse_configuration(to_policy_config(video_config), to_policy_session(session));
+    if (std::holds_alternative<policy::failed_to_parse_tag_t>(parsed)) return failed_to_parse_tag_t {};
+    if (std::holds_alternative<policy::configuration_disabled_tag_t>(parsed)) return configuration_disabled_tag_t {};
+    const auto &policy_result = std::get<policy::configuration_t>(parsed);
+    SingleDisplayConfiguration result {};
+    result.m_device_id = policy_result.m_device_id;
+    result.m_device_prep = static_cast<SingleDisplayConfiguration::DevicePreparation>(policy_result.m_device_prep);
+    if (policy_result.m_resolution) result.m_resolution = Resolution {policy_result.m_resolution->m_width, policy_result.m_resolution->m_height};
+    if (policy_result.m_refresh_rate) result.m_refresh_rate = Rational {policy_result.m_refresh_rate->m_numerator, policy_result.m_refresh_rate->m_denominator};
+    if (policy_result.m_hdr_state) result.m_hdr_state = static_cast<HdrState>(*policy_result.m_hdr_state);
+    return result;
+
+#if 0
     const auto device_prep {parse_device_prep_option(video_config)};
     if (!device_prep) {
       return configuration_disabled_tag_t {};
     }
 
     SingleDisplayConfiguration config;
-    config.m_device_id = video_config.output_name;
+    config.m_device_id = resolve_device_id(config::get_active_output_name());
     config.m_device_prep = *device_prep;
     config.m_hdr_state = parse_hdr_option(video_config, session);
 
@@ -878,5 +990,6 @@ namespace display_device {
     }
 
     return config;
+#endif
   }
 }  // namespace display_device

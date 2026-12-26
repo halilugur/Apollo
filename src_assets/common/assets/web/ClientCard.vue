@@ -1,42 +1,57 @@
 <template>
-    <section class="card">
-        <div class="card-header">
-            <i class="fas fa-mobile-screen-button"></i>
-            <h2>{{ $t('client_card.clients') }}</h2>
-        </div>
-        <div class="card-body pb-0 ap-card-lead">{{ $t('client_card.clients_desc') }}</div>
-        <ul class="ap-links">
-            <li v-for="{ platform, icon, name, link } of clients" :key="platform">
-                <a :href="link || undefined" :class="{ disabled: !link }" target="_blank" rel="noopener">
-                    <i :class="icon"></i>
-                    <span><strong>{{ platform }}</strong> · {{ name }}</span>
-                    <i class="fas fa-arrow-up-right-from-square" v-if="link"></i>
-                </a>
-            </li>
-        </ul>
-        <div class="card-footer ap-card-lead small">{{ $t('client_card.generic_moonlight_clients_desc') }}</div>
-    </section>
+  <div class="card p-2">
+    <div class="card-body">
+      <h2>{{ $t('client_card.clients') }}</h2>
+      <br />
+      <p>{{ $t('client_card.clients_desc') }}</p>
+      <div class="card-group p-4 align-items-center">
+        <a
+          v-for="{ platform, icon, name, link } of clients"
+          class="btn m-1"
+          :class="[(link && 'btn-success') || 'btn-secondary']"
+          :href="link"
+          target="_blank"
+          @click="shouldOpen($event, link)"
+          ><i v-if="icon" :class="icon"></i> <span class="platform-text">{{ platform }}</span> [
+          {{ name }} ]
+        </a>
+      </div>
+      <i>* {{ $t('client_card.generic_moonlight_clients_desc') }}</i>
+    </div>
+  </div>
 </template>
 
+<style scoped>
+.platform-text {
+  font-weight: bold;
+}
+</style>
+
 <script setup>
-    const clients = [
-        {
-            platform: 'Android',
-            icon: 'fa-brands fa-android',
-            name: 'Artemis',
-            link: 'https://github.com/ClassicOldSong/moonlight-android'
-        },
-        {
-            platform: 'iOS',
-            icon: 'fa-brands fa-apple',
-            name: 'Coming soon...',
-            link: ''
-        },
-        {
-            platform: 'Desktop',
-            icon: 'fa-solid fa-desktop',
-            name: 'Coming soon...',
-            link: ''
-        }
-    ]
+const clients = [
+  {
+    platform: 'Android',
+    icon: 'fa-brands fa-android',
+    name: 'Artemis',
+    link: 'https://github.com/ClassicOldSong/moonlight-android',
+  },
+  {
+    platform: 'iOS',
+    icon: 'fa-brands fa-apple',
+    name: 'Coming soon...',
+    link: '',
+  },
+  {
+    platform: 'Desktop',
+    icon: 'fa-solid fa-desktop',
+    name: 'Coming soon...',
+    link: '',
+  },
+];
+
+const shouldOpen = (e, link) => {
+  if (!link) {
+    e.preventDefault();
+  }
+};
 </script>

@@ -1,14 +1,14 @@
 # Getting Started
 
-The recommended method for running Sunshine is to use the [binaries](#binaries) included in the
+The recommended method for running Vibepollo is to use the [binaries](#binaries) included in the
 [latest release][latest-release], unless otherwise specified.
 
-[Pre-releases](https://github.com/LizardByte/Sunshine/releases) are also available. These should be considered beta,
+[Pre-releases](https://github.com/Nonary/Vibepollo/releases) are also available. These should be considered beta,
 and release artifacts may be missing when merging changes on a faster cadence.
 
 ## Binaries
 
-Binaries of Sunshine are created for each release. They are available for Linux, macOS, and Windows.
+Binaries of Vibepollo are created for each release. Availability varies by platform while the distribution channels are being established.
 Binaries can be found in the [latest release][latest-release].
 
 > [!NOTE]
@@ -28,233 +28,123 @@ and [ghcr.io](https://github.com/orgs/LizardByte/packages?repo_name=sunshine).
 
 See [Docker](../DOCKER_README.md) for more information.
 
-### Linux
-**CUDA Compatibility**
+### FreeBSD
 
-CUDA is used for NVFBC capture.
+#### Install
+1. Download the appropriate package for your architecture
 
-> [!NOTE]
-> See [CUDA GPUS](https://developer.nvidia.com/cuda-gpus) to cross-reference Compute Capability to your GPU.
-> The table below applies to packages provided by LizardByte. If you use an official LizardByte package, then you do not
-> need to install CUDA.
+   | Architecture  | Package                                                                                                                                |
+   |---------------|----------------------------------------------------------------------------------------------------------------------------------------|
+   | amd64/x86_64  | [Sunshine-FreeBSD-14.4-amd64.pkg](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-FreeBSD-14.3-amd64.pkg)     |
+   | arm64/aarch64 | [Sunshine-FreeBSD-14.4-aarch64.pkg](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-FreeBSD-14.3-aarch64.pkg) |
 
-<table>
-    <caption>CUDA Compatibility</caption>
-    <tr>
-        <th>CUDA Version</th>
-        <th>Min Driver</th>
-        <th>CUDA Compute Capabilities</th>
-        <th>Package</th>
-    </tr>
-    <tr>
-        <td rowspan="8">12.9.1</td>
-        <td rowspan="8">575.57.08</td>
-        <td rowspan="8">50;52;60;61;62;70;72;75;80;86;87;89;90;100;101;103;120;121</td>
-        <td>sunshine.AppImage</td>
-    </tr>
-    <tr>
-        <td>sunshine-ubuntu-22.04-{arch}.deb</td>
-    </tr>
-    <tr>
-        <td>sunshine-ubuntu-24.04-{arch}.deb</td>
-    </tr>
-    <tr>
-        <td>sunshine-debian-trixie-{arch}.deb</td>
-    </tr>
-    <tr>
-        <td>sunshine_{arch}.flatpak</td>
-    </tr>
-    <tr>
-        <td>Sunshine (copr - Fedora 41)</td>
-    </tr>
-    <tr>
-        <td>Sunshine (copr - Fedora 42)</td>
-    </tr>
-    <tr>
-        <td>sunshine.pkg.tar.zst</td>
-    </tr>
-</table>
-
-#### AppImage
-
-> [!CAUTION]
-> Use distro-specific packages instead of the AppImage if they are available.
-
-According to AppImageLint the supported distro matrix of the AppImage is below.
-
-- ✖ Debian bullseye
-- ✔ Debian bookworm
-- ✔ Debian trixie
-- ✔ Debian sid
-- ✔ Ubuntu plucky
-- ✔ Ubuntu noble
-- ✔ Ubuntu jammy
-- ✖ Ubuntu focal
-- ✖ Ubuntu bionic
-- ✖ Ubuntu xenial
-- ✖ Ubuntu trusty
-- ✖ Rocky Linux 8
-- ✖ Rocky Linux 9
-
-##### Install
-1. Download [sunshine.AppImage](https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine.AppImage)
-   into your home directory.
-   ```bash
-   cd ~
-   wget https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine.AppImage
-   ```
 2. Open terminal and run the following command.
-   ```bash
-   ./sunshine.AppImage --install
+   ```sh
+   sudo pkg install ./Sunshine-FreeBSD-14.4-{arch}.pkg
    ```
 
-##### Run
-```bash
-./sunshine.AppImage --install && ./sunshine.AppImage
+#### Uninstall
+```sh
+sudo pkg delete Sunshine
 ```
 
-##### Uninstall
-```bash
-./sunshine.AppImage --remove
-```
+### Linux
 
-#### ArchLinux
+Linux support is in **beta** and ships as a native package for **Arch Linux and CachyOS** (x86_64).
+Vibepollo is developed and tested on **CachyOS with KDE Plasma 6 on Wayland**; other Arch-based
+distributions are supported on a best-effort basis. AppImage, Flatpak, Debian/Ubuntu,
+Fedora/openSUSE, Homebrew, and Docker builds are not produced for this beta.
 
-> [!CAUTION]
-> Use AUR packages at your own risk.
+The complete guide, including manual installation, verification, troubleshooting, and the file
+layout, is [docs/linux/install.md](linux/install.md).
 
-##### Install Prebuilt Packages
-Follow the instructions at LizardByte's [pacman-repo](https://github.com/LizardByte/pacman-repo) to add
-the repository. Then run the following command.
-```bash
-pacman -S sunshine
-```
+#### Arch Linux and CachyOS
 
-##### Install PKGBUILD Archive
-Open terminal and run the following command.
-```bash
-wget https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine.pkg.tar.gz
-tar -xvf sunshine.pkg.tar.gz
-cd sunshine
+##### Requirements
 
-# install optional dependencies
-pacman -S cuda  # Nvidia GPU encoding support
-pacman -S libva-mesa-driver  # AMD GPU encoding support
-
-makepkg -si
-```
-
-##### Uninstall
-```bash
-pacman -R sunshine
-```
-
-#### Debian/Ubuntu
-##### Install
-Download `sunshine-{distro}-{distro-version}-{arch}.deb` and run the following command.
-```bash
-sudo dpkg -i ./sunshine-{distro}-{distro-version}-{arch}.deb
-```
-
-> [!NOTE]
-> The `{distro-version}` is the version of the distro we built the package on. The `{arch}` is the
-> architecture of your operating system.
-
-> [!TIP]
-> You can double-click the deb file to see details about the package and begin installation.
-
-##### Uninstall
-```bash
-sudo apt remove sunshine
-```
-
-#### Fedora
-
-> [!TIP]
-> The package name is case-sensitive.
+- **KDE Plasma 6 on Wayland**, started by **SDDM** or **Plasma Login Manager**. GNOME, X11
+  sessions, other compositors, and remote logins are not streamed.
+- **Linux 6.16 or newer with matching kernel headers** (for example `linux-cachyos-headers`).
+  The managed virtual-display driver is built with DKMS during installation.
+- **A GPU with an H.264 hardware encoder.** NVIDIA uses NVENC from `nvidia-utils`; AMD and Intel
+  use VAAPI (`libva-mesa-driver` or `intel-media-driver`). Testing has focused on NVIDIA and modern
+  AMD GPUs; older cards may not work properly. Pre-login streaming is NVIDIA-only.
+- **A single interactive desktop account**, or run
+  `sudo vibepollo configure USER` once to choose the owner.
 
 ##### Install
-1. Enable copr repository.
+
+Download and run the installer script. It checks the requirements, installs the headers for the
+running kernel, installs the package from the signed repository (or the latest GitHub release when
+the repository is unavailable), opens firewalld or ufw, and tells you whether to reboot:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/Nonary/Vibepollo/master/scripts/linux_install.sh
+sudo bash linux_install.sh
+```
+
+To install a specific release, pass `--version 2.0.0`. To install a package you already
+downloaded from the [releases page](https://github.com/Nonary/Vibepollo/releases), pass
+`--package ./vibepollo-*.pkg.tar.zst`. Manual repository and `pacman -U` steps are in the
+[Linux install guide](linux/install.md#install-manually).
+
+##### After installation
+
+1. **Reboot after the first installation.** The login screen and desktop need to load Vibepollo's
+   display and session integration. On updates, reboot if asked. A kernel that still holds an older
+   driver, or a one-time Secure Boot key enrollment, needs one reboot.
+2. **Log in to Plasma (Wayland) and pair.** Open `https://localhost:47990` on the machine, create
+   the Web UI login, then pair Moonlight with the PIN. Pairing also works at the login screen:
+   enter the PIN in the Web UI from another device.
+3. **Open the firewall** if the script did not do it for you:
+
    ```bash
-   sudo dnf copr enable lizardbyte/stable
+   # firewalld
+   sudo firewall-cmd --permanent --add-service=vibepollo && sudo firewall-cmd --reload
+   # ufw
+   sudo ufw allow Vibepollo
    ```
 
-   or
-   ```bash
-   sudo dnf copr enable lizardbyte/beta
-   ```
+   Vibepollo listens on TCP 47984, 47989, 47990, and 48010, and UDP 47998 to 48000 and 48010.
+4. **Start a new login session** so the PipeWire audio drop-in the package installs takes effect.
+   The first-install reboot above already does this.
 
-2. Install the package.
-   ```bash
-   sudo dnf install Sunshine
-   ```
+Check the host with:
 
+```bash
+sudo systemctl status vibepollo-session-controller.service vibepollo.service
+sudo journalctl -u vibepollo-session-controller.service -u vibepollo.service -b
+```
 ##### Uninstall
 ```bash
-sudo dnf remove Sunshine
+sudo pacman -R vibepollo
 ```
 
-#### Flatpak
-
-> [!CAUTION]
-> Use distro-specific packages instead of the Flatpak if they are available.
-
-Using this package requires that you have [Flatpak](https://flatpak.org/setup) installed.
-
-##### Download (local option)
-1. Download `sunshine_{arch}.flatpak` and run the following command.
-
-   > [!NOTE]
-   > Replace `{arch}` with your system architecture.
-
-##### Install (system level)
-**Flathub**
-```bash
-flatpak install --system flathub dev.lizardbyte.app.Sunshine
-```
-
-**Local**
-```bash
-flatpak install --system ./sunshine_{arch}.flatpak
-```
-
-##### Install (user level)
-**Flathub**
-```bash
-flatpak install --user flathub dev.lizardbyte.app.Sunshine
-```
-
-**Local**
-```bash
-flatpak install --user ./sunshine_{arch}.flatpak
-```
-
-##### Additional installation (required)
-```bash
-flatpak run --command=additional-install.sh dev.lizardbyte.app.Sunshine
-```
-
-##### Run with NVFBC capture (X11 Only)
-```bash
-flatpak run dev.lizardbyte.app.Sunshine
-```
-
-##### Run with KMS capture (Wayland & X11)
-```bash
-sudo -i PULSE_SERVER=unix:/run/user/$(id -u $whoami)/pulse/native flatpak run dev.lizardbyte.app.Sunshine
-```
-
-##### Uninstall
-```bash
-flatpak run --command=remove-additional-install.sh dev.lizardbyte.app.Sunshine
-flatpak uninstall --delete-data dev.lizardbyte.app.Sunshine
-```
-
-#### Homebrew
+### macOS
 
 > [!IMPORTANT]
-> The Homebrew package is experimental on Linux.
+> Sunshine on macOS is experimental. Gamepads do not work.
 
+#### DMG
+
+##### Install
+
+1. Download and install based on your architecture:
+
+   | Architecture          | Package                                                                                                                |
+   |-----------------------|------------------------------------------------------------------------------------------------------------------------|
+   | arm64 (Apple Silicon) | [Sunshine-macOS-arm64.dmg](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-macOS-arm64.dmg)   |
+   | x86_64 (Intel)        | [Sunshine-macOS-x86_64.dmg](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-macOS-x86_64.dmg) |
+
+2. Open the downloaded `.dmg` file.
+3. Drag `Sunshine.app` into the `Applications` folder.
+4. Eject the disk image.
+
+##### Uninstall
+1. Quit Sunshine if it is running.
+2. Open `Finder`, navigate to `Applications`, and drag `Sunshine.app` to the Trash.
+
+#### Homebrew
 This package requires that you have [Homebrew](https://docs.brew.sh/Installation) installed.
 
 ##### Install
@@ -270,38 +160,50 @@ brew install sunshine
 brew uninstall sunshine
 ```
 
-### macOS
-
-> [!IMPORTANT]
-> Sunshine on macOS is experimental. Gamepads do not work.
-
-#### Homebrew
-This package requires that you have [Homebrew](https://docs.brew.sh/Installation) installed.
-
-##### Install
-```bash
-brew tap LizardByte/homebrew
-brew install sunshine
-```
-
-##### Uninstall
-```bash
-brew uninstall sunshine
-```
-
 > [!TIP]
 > For beta you can replace `sunshine` with `sunshine-beta` in the above commands.
 
 ### Windows
 
+> [!NOTE]
+> Sunshine supports ARM64 on Windows; however, this should be considered experimental. This version does not properly
+> support GPU scheduling and any hardware acceleration.
+
 #### Installer (recommended)
 
-1. Download and install
-   [Sunshine-Windows-AMD64-installer.exe](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-installer.exe)
+> [!CAUTION]
+> The msi installer is preferred moving forward. Before using a different type of installer, you should manually
+> uninstall the previous installation.
+
+1. Download and install based on your architecture:
+
+   | Architecture          | Installer                                                                                                                                    |
+   |-----------------------|----------------------------------------------------------------------------------------------------------------------------------------------|
+   | AMD64/x64 (Intel/AMD) | [Sunshine-Windows-AMD64-installer.msi](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-installer.msi) |
+   | AMD64/x64 (Intel/AMD) | [Sunshine-Windows-AMD64-installer.exe](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-installer.exe) |
+   | ARM64                 | [Sunshine-Windows-ARM64-installer.msi](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-ARM64-installer.msi) |
+   | ARM64                 | [Sunshine-Windows-ARM64-installer.exe](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-ARM64-installer.exe) |
+
+> [!TIP]
+> Installer logs can be found in the following locations.<br>
+> | File | log paths |
+> | ---- | --------- |
+> | .exe | `%%PROGRAMFILES%/Sunshine/install.log` (AMD64 only)<br>`%%TEMP%/Sunshine/logs/install/` |
+> | .msi | `%%TEMP%/Sunshine/logs/install/` |
 
 > [!CAUTION]
 > You should carefully select or unselect the options you want to install. Do not blindly install or
 > enable features.
+
+To present a wired USB DualSense with native waveform haptics to Windows games, select the optional
+**DualSense USB audio and haptics** component in the Vibepollo installer.
+It is off by default, installs the bundled Microsoft-signed usbip-win2 transport,
+and may require a Windows restart. Then enable **DualSense waveform haptics** for
+an application, or choose **DualSense with waveform haptics** in Settings → Input
+to use it for all streams. Compatible games and a Moonlight client implementing
+waveform feedback are required. See the [Windows DualSense setup guide](windows-dualsense-haptics.md).
+The USB/IP transport is shared with other applications and remains installed
+when Vibepollo is uninstalled.
 
 To uninstall, find Sunshine in the list <a href="ms-settings:installed-apps">here</a> and select "Uninstall" from the
 overflow menu. Different versions of Windows may provide slightly different steps for uninstall.
@@ -312,8 +214,13 @@ overflow menu. Different versions of Windows may provide slightly different step
 > By using this package instead of the installer, performance will be reduced. This package is not
 > recommended for most users. No support will be provided!
 
-1. Download and extract
-   [Sunshine-Windows-AMD64-portable.zip](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-portable.zip)
+1. Download and extract based on your architecture:
+
+   | Architecture          | Installer                                                                                                                                  |
+   |-----------------------|--------------------------------------------------------------------------------------------------------------------------------------------|
+   | AMD64/x64 (Intel/AMD) | [Sunshine-Windows-AMD64-portable.zip](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-portable.zip) |
+   | ARM64                 | [Sunshine-Windows-ARM64-portable.zip](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-ARM64-portable.zip) |
+
 2. Open command prompt as administrator
 3. Firewall rules
 
@@ -329,21 +236,7 @@ overflow menu. Different versions of Windows may provide slightly different step
    scripts/delete-firewall-rule.bat
    ```
 
-4. Virtual Gamepad Support
-
-   Install:
-   ```bash
-   cd /d {path to extracted directory}
-   scripts/install-gamepad.bat
-   ```
-
-   Uninstall:
-   ```bash
-   cd /d {path to extracted directory}
-   scripts/uninstall-gamepad.bat
-   ```
-
-5. Windows service
+4. Windows service
 
    Install:
    ```bash
@@ -361,47 +254,58 @@ overflow menu. Different versions of Windows may provide slightly different step
 ## Initial Setup
 After installation, some initial setup is required.
 
+### FreeBSD
+
+#### Virtual Input Devices
+
+> [!IMPORTANT]
+> To use virtual input devices (keyboard, mouse, gamepads), you must add your user to the `input` group.
+
+The installation process creates the `input` group and configures permissions for `/dev/uinput`.
+To allow your user to create virtual input devices, run:
+
+```bash
+pw groupmod input -m $USER
+```
+
+After adding yourself to the group, log out and log back in for the changes to take effect.
+
 ### Linux
 
-#### KMS Capture
+#### Services
 
-> [!WARNING]
-> Capture of most Wayland-based desktop environments will fail unless this step is performed.
-
-> [!NOTE]
-> `cap_sys_admin` may as well be root, except you don't need to be root to run the program. This is necessary to
-> allow Sunshine to use KMS capture.
-
-##### Enable
-```bash
-sudo setcap cap_sys_admin+p $(readlink -f $(which sunshine))
-```
-
-#### X11 Capture
-For X11 capture to work, you may need to disable the capabilities that were set for KMS capture.
+The Arch/CachyOS package installs Vibepollo as machine-wide system services.
+The session controller is enabled during installation and starts the streaming host whenever the
+configured user's KDE Plasma Wayland session is active:
 
 ```bash
-sudo setcap -r $(readlink -f $(which sunshine))
+sudo systemctl status vibepollo-session-controller.service vibepollo.service
+sudo journalctl -u vibepollo-session-controller.service -u vibepollo.service --since '-10 minutes'
 ```
 
-#### Service
+Do not start `vibepollo.service` directly; the controller binds the login session first. If the
+installer could not pick the desktop account automatically, choose it once and enable the
+controller:
 
-**Start once**
 ```bash
-systemctl --user start sunshine
+sudo vibepollo configure USER
+sudo systemctl enable --now vibepollo-session-controller.service
 ```
 
-**Start on boot**
-```bash
-systemctl --user enable sunshine
-```
+There is no per-user unit on Linux. Never enable `app-io.github.Nonary.vibepollo` with
+`systemctl --user`, and never add file capabilities to `/usr/bin/vibepollo`; the packaged host
+already carries the capabilities it needs.
 
 ### macOS
 The first time you start Sunshine, you will be asked to grant access to screen recording and your microphone.
 
-Sunshine can only access microphones on macOS due to system limitations. To stream system audio use
+Sunshine supports native system audio capture on macOS 14.0 (Sonoma) and newer via Apple’s Audio Tap API.
+To use it, simply leave the **Audio Sink** setting blank.
+
+If you prefer to manage your own loopback device, you can still use
 [Soundflower](https://github.com/mattingalls/Soundflower) or
-[BlackHole](https://github.com/ExistentialAudio/BlackHole).
+[BlackHole](https://github.com/ExistentialAudio/BlackHole)
+and enter its device name in the [audio_sink](configuration.md#audio_sink) field.
 
 > [!NOTE]
 > Command Keys are not forwarded by Moonlight. Right Option-Key is mapped to CMD-Key.
@@ -409,88 +313,92 @@ Sunshine can only access microphones on macOS due to system limitations. To stre
 > [!CAUTION]
 > Gamepads are not currently supported.
 
+### Windows
+In order for virtual gamepads to work, you must install ViGEmBus. You can do this from the troubleshooting tab
+in the web UI, as long as you are running Sunshine as a service or as an administrator. After installation, it is
+recommended to restart your computer.
+
+![ViGEmBus Installation](images/vigembus-installer.png)
+
 ## Usage
 
 ### Basic usage
-If Sunshine is not installed/running as a service, then start Sunshine with the following command, unless a start
-command is listed in the specified package [install](#install) instructions above.
-
-> [!NOTE]
-> A service is a process that runs in the background. This is the default when installing Sunshine from the
-> Windows installer. Running multiple instances of Sunshine is not advised.
+On Windows and Linux, Vibepollo runs as a service that the installer sets up; you do not start it by
+hand. On Linux the session controller starts the host whenever the configured user's Plasma Wayland
+session is active (see the [Linux install guide](linux/install.md)). Elsewhere, start it with:
 
 ```bash
-sunshine
+vibepollo
 ```
+
+> [!NOTE]
+> Running multiple instances of Vibepollo is not advised.
 
 ### Specify config file
 ```bash
-sunshine <directory of conf file>/sunshine.conf
+vibepollo <directory of conf file>/vibepollo.conf
 ```
 
 > [!NOTE]
-> You do not need to specify a config file. If no config file is entered, the default location will be used.
-
-> [!TIP]
+> This step is optional, you do not need to specify a config file.
+> If no config file is entered, the default location will be used.
 > The configuration file specified will be created if it doesn't exist.
 
-### Start Sunshine over SSH (Linux/X11)
-Assuming you are already logged into the host, you can use this command
-
-```bash
-ssh <user>@<ip_address> 'export DISPLAY=:0; sunshine'
-```
-
-If you are logged into the host with only a tty (teletypewriter), you can use `startx` to start the X server prior to
-executing Sunshine. You nay need to add `sleep` between `startx` and `sunshine` to allow more time for the display to
-be ready.
-
-```bash
-ssh <user>@<ip_address> 'startx &; export DISPLAY=:0; sunshine'
-```
-
-> [!TIP]
-> You could also use the `~/.bash_profile` or `~/.bashrc` files to set up the `DISPLAY` variable.
-
-@seealso{See [Remote SSH Headless Setup](https://app.lizardbyte.dev/2023-09-14-remote-ssh-headless-sunshine-setup)
-on how to set up a headless streaming server without autologin and dummy plugs (X11 + NVidia GPUs)}
+### Headless Linux hosts
+Vibepollo does not stream X11 sessions or manually started hosts. On a headless Linux machine keep
+the SDDM or Plasma Login Manager greeter running: NVIDIA hosts stream the login screen itself and
+you sign in from Moonlight, while AMD and Intel hosts need an autologin or a local sign-in before
+the stream starts. The managed virtual display replaces dummy plugs.
 
 ### Configuration
 
-Sunshine is configured via the web ui, which is available on [https://localhost:47990](https://localhost:47990)
-by default. You may replace *localhost* with your internal ip address.
+Vibepollo is configured via the Web UI at [https://localhost:47990](https://localhost:47990)
+on the host by default. From another device on your LAN, replace only `localhost` with
+the host's LAN IP address, for example `https://192.168.1.10:47990`. Keep the `https://`
+prefix: entering just an IP address and port can make the browser try plain HTTP,
+which the HTTPS Web UI port does not accept. If you changed the base `port` setting,
+use the Web UI port shown in the startup log instead of `47990`.
+
+For an empty response or other connection failure, see
+[Web UI Access](troubleshooting.md#web-ui-access) before changing firewall or access settings.
 
 > [!NOTE]
-> Ignore any warning given by your browser about "insecure website". This is due to the SSL certificate
-> being self-signed.
+> The default certificate is self-signed, so your browser may show a certificate-trust
+> warning even when you use HTTPS. This is separate from a plain-HTTP connection failure.
+> Do not enter credentials if you cannot verify that you are connecting to your own host.
+> For warning-free access, use a certificate trusted by your browser and valid for the
+> hostname or IP address in the URL. Switching to HTTP does not solve certificate trust.
 
 > [!CAUTION]
 > If running for the first time, make sure to note the username and password that you created.
 
-1. Add games and applications.
-2. Adjust any configuration settings as needed.
-3. In Moonlight, you may need to add the PC manually.
-4. When Moonlight requests for you insert the pin:
+1. Change the web-ui to your desired theme, using the dropdown menu in the navbar.
+   ![Theme Selection](images/split-themes.png)
+2. Add games and applications.
+   ![Applications](images/applications.png)
+3. Adjust any configuration settings as needed. You can search for options in the search bar.
+   ![Configuration](images/configuration-search.png)
+4. Find Moonlight clients and other tools for Sunshine in the `Featured Apps` tab.
+   ![Featured Apps](images/featured-apps.png)
+5. In Moonlight, you may need to add the PC manually.
+6. When Moonlight requests for you insert the pin:
 
-   - Login to the web ui
+   - Login to the web-ui
    - Go to "PIN" in the Navbar
-   - Type in your PIN and press Enter, you should get a Success Message
+   - Type in your PIN and press `Enter`, and enter a name of your choosing for the device.
+     You should get a Success Message!
    - In Moonlight, select one of the Applications listed
+
+7. If you run into issues, logs are available in the `Troubleshooting` tab.
+   You can navigate through each warning/error message for clues to the issue.
+   ![Logs](images/troubleshooting-logs.png)
 
 ### Arguments
 To get a list of available arguments, run the following command.
 
-@tabs{
-   @tab{ General | ```bash
-      sunshine --help
-      ```}
-   @tab{ AppImage | ```bash
-      ./sunshine.AppImage --help
-      ```}
-   @tab{ Flatpak | ```bash
-      flatpak run --command=sunshine dev.lizardbyte.app.Sunshine --help
-      ```}
-}
+```bash
+vibepollo --help
+```
 
 ### Shortcuts
 All shortcuts start with `Ctrl+Alt+Shift`, just like Moonlight.
@@ -522,16 +430,26 @@ All shortcuts start with `Ctrl+Alt+Shift`, just like Moonlight.
 * The "Desktop" app works the same as any other application except it has no commands. It does not start an application,
   instead it simply starts a stream. If you removed it and would like to get it back, just add a new application with
   the name "Desktop" and "desktop.png" as the image path.
-* For the Linux flatpak you must prepend commands with `flatpak-spawn --host`.
-* If inputs (mouse, keyboard, gamepads...) aren't working after connecting, add the user running sunshine to the `input` group.
+* If inputs (mouse, keyboard, gamepads...) aren't working after connecting:
+
+  * On Linux the packaged host already belongs to the `vibepollo-uinput` group that owns
+    `/dev/uinput` and `/dev/uhid`; check `journalctl -u vibepollo.service` for uinput errors.
+  * On FreeBSD, add the user running Vibepollo to the `input` group.
+
+* The FreeBSD version of Sunshine is missing some features that are present on Linux.
+  The following are known limitations.
+
+  * Only X11 and Wayland capture are supported
+  * DualSense/DS5 emulation is not available due to missing uhid features
+
 
 ### HDR Support
 Streaming HDR content is officially supported on Windows hosts and experimentally supported for Linux hosts.
 
 * General HDR support information and requirements:
 
-  * HDR must be activated in the host OS, which may require an HDR-capable display or EDID emulator dongle
-    connected to your host PC.
+  * HDR must be activated in the host OS, which may require an HDR-capable physical display, an EDID
+    emulator dongle, or a managed Vibepollo HDR virtual display connected to the desktop session.
   * You must also enable the HDR option in your Moonlight client settings, otherwise the stream will be SDR
     (and probably overexposed if your host is HDR).
   * A good HDR experience relies on proper HDR display calibration both in the OS and in game. HDR calibration can
@@ -551,9 +469,56 @@ Additional information:
   }
 
 @tab{ Linux |
-  - HDR streaming is supported for Intel and AMD GPUs that support encoding HEVC Main 10 or AV1 10-bit profiles using VAAPI.
-  - The KMS capture backend is required for HDR capture. Other capture methods, like NvFBC or X11, do not support HDR.
+  - HDR streaming is supported for Intel and AMD GPUs using VAAPI and NVIDIA GPUs using NVENC when
+    the encoder supports HEVC Main 10 or AV1 10-bit profiles.
+  - Managed HDR virtual displays use direct DRM/KMS capture so their 10-bit scanout reaches the
+    encoder. KWin ScreenCast remains recommended for managed SDR capture. NvFBC and X11 capture do
+    not support HDR.
   - You will need a desktop environment with a compositor that supports HDR rendering, such as Gamescope or KDE Plasma 6.
+  - Native Vibepollo installations can provide private HDR10 virtual outputs through the
+    `vibeshine_drm` compatibility module supplied by `libvirtualdisplay`. It requires Linux 6.16 or newer and matching kernel headers. Its EDID
+    advertises BT.2020, PQ, and HDR static metadata, while its connector and planes support 10-bit output.
+    The driver notifies direct KMS capture when a presentation completes and exports the exact pinned
+    primary-plane DMA-BUF for that sequence, so sparse changes are captured immediately and bursts are
+    coalesced to the stream's requested maximum frame rate without re-querying KMS state. The managed
+    output exposes only a primary plane, forcing the compositor to include cursors and overlays in that
+    final framebuffer. Older modules without the frame-export ABI are rejected rather than polled.
+
+  Native packages build the module and start the managed virtual-display pool automatically.
+  To retry the build by hand or inspect the installed module:
+
+  ```bash
+  sudo vibepollo driver install
+  modinfo vibeshine_drm
+  ```
+
+  Updating the module on disk does not replace one already held open by the
+  compositor. Compare `modinfo -F version vibeshine_drm` with
+  `cat /sys/module/vibeshine_drm/version`; reboot before testing when they
+  differ. A working event-capable stream logs `Using event-driven KMS capture
+  for vibeshine_drm CRTC`.
+
+  Native packages and `vibeshine-drm-setup.service` attempt the module build automatically; the
+  first command retries it manually. Privileged helpers always install under the fixed, root-owned
+  `/usr/libexec/vibeshine` path even when the application uses a custom prefix. The pool service
+  provisions eight dormant private outputs using the custom GPU-attached backend. If the module
+  cannot be built or loaded, managed virtual displays remain unavailable rather than falling back
+  to CPU-backed stock VKMS.
+
+  On Arch Linux and CachyOS, install matching headers for every kernel you boot. If they are
+  absent, the package asks pacman which installed package owns the running kernel and prints the
+  exact `sudo pacman -S --needed <kernel-package>-headers` command. This covers standard, LTS,
+  and CachyOS kernel variants without guessing a package name. The native package uses DKMS and
+  signs rebuilt modules automatically and verifies the signer embedded in every installed module.
+  On stock Arch and CachyOS kernels this all happens during package installation: accept pacman's
+  normal install confirmation and no separate signing or enrollment command is required, including
+  when Secure Boot uses a direct Limine or systemd-boot chain.
+
+  Only a custom kernel configured to enforce trusted module signatures needs additional
+  authorization. When that is detected, the package installation launches the one-time signing-key
+  confirmation automatically. After confirming it, reboot and approve the pending firmware
+  confirmations once; future kernel and Vibepollo updates remain automatic. If a noninteractive
+  package frontend cannot display the prompt, retry the package installation from a terminal.
 
   @seealso{[Arch wiki on HDR Support for Linux](https://wiki.archlinux.org/title/HDR_monitor_support) and
   [Reddit Guide for HDR Support for AMD GPUs](https://www.reddit.com/r/linux_gaming/comments/10m2gyx/guide_alpha_test_hdr_on_linux)}
@@ -568,6 +533,16 @@ Guides are available [here](guides.md).
 @admonition{Community! |
 Tutorials and Guides are community generated. Want to contribute? Reach out to us on our discord server.}
 
+### Version Status Messages
+The Web UI provides detailed context about how your locally built Sunshine instance relates to the latest public release:
+
+* Ahead: Your build's commit is ahead of the latest release tag (extra commits not yet part of a release). You will not be prompted to update.
+* Behind: Your build is a number of commits behind the latest release; an update is recommended.
+* Pre-release / Development: Non-`master` branch builds or builds that embed a short commit hash (or have a `.dirty` suffix) are treated as pre-release builds.
+* Unknown Distance: If the GitHub compare API cannot be reached, a neutral message is shown instead of an update prompt.
+
+Commit distance is determined using the GitHub compare endpoint between the latest release tag and the compiled commit hash.
+
 <div class="section_buttons">
 
 | Previous                 |                      Next |
@@ -581,4 +556,4 @@ Tutorials and Guides are community generated. Want to contribute? Reach out to u
   [TOC]
 </details>
 
-[latest-release]: https://github.com/LizardByte/Sunshine/releases/latest
+[latest-release]: https://github.com/Nonary/Vibepollo/releases/latest
