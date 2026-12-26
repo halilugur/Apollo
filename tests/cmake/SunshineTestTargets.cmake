@@ -49,6 +49,15 @@ function(sunshine_add_test_target)
         ${SUNSHINE_TEST_INCLUDE_DIRECTORIES})
     target_compile_definitions(${SUNSHINE_TEST_NAME} PRIVATE ${SUNSHINE_TEST_DEFINITIONS})
     target_link_libraries(${SUNSHINE_TEST_NAME} PRIVATE ${SUNSHINE_TEST_LINK_LIBRARIES})
+    # A system-wide Boost puts every Boost header on the compiler's default search
+    # path, and some registrations rely on that for headers which their product
+    # sources include. When this project fetches and builds Boost itself, nothing
+    # is on the default path. Give the target the include directories of the
+    # fetched libraries, so that both setups compile the same registrations. The
+    # libraries are static, so none of them is linked unless the target uses it.
+    if(FETCH_CONTENT_BOOST_USED)
+        target_link_libraries(${SUNSHINE_TEST_NAME} PRIVATE ${Boost_LIBRARIES})
+    endif()
     target_link_options(${SUNSHINE_TEST_NAME} PRIVATE)
     set_target_properties(${SUNSHINE_TEST_NAME} PROPERTIES
         FOLDER "tests/${SUNSHINE_TEST_CATEGORY}"
