@@ -26,7 +26,19 @@ install(TARGETS audio-info RUNTIME DESTINATION "tools" COMPONENT audio)
 install(TARGETS sunshinesvc RUNTIME DESTINATION "tools" COMPONENT application)
 
 # Drivers
-install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/drivers/sudovda"
+# The driver binaries are not tracked in git (*.dll and *.exe are ignored), they have to be placed next to
+# SudoVDA.inf before packaging. Fail the packaging instead of silently creating an installer that is not able to
+# install the virtual display driver.
+set(SUDOVDA_DRIVER_DIR "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/drivers/sudovda")
+install(CODE "
+        foreach(sudovda_file \"SudoVDA.dll\" \"nefconc.exe\")
+            if(NOT EXISTS \"${SUDOVDA_DRIVER_DIR}/\${sudovda_file}\")
+                message(FATAL_ERROR \"\${sudovda_file} is missing from ${SUDOVDA_DRIVER_DIR}. \"
+                        \"The SudoVDA driver binaries are required to package Apollo.\")
+            endif()
+        endforeach()"
+        COMPONENT sudovda)
+install(DIRECTORY "${SUDOVDA_DRIVER_DIR}"
         DESTINATION "drivers"
         COMPONENT sudovda)
 
