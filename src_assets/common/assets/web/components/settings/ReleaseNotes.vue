@@ -8,6 +8,7 @@ import {
   type ChangelogEntry,
   type GitHubReleaseLike,
 } from '@/utils/changelog';
+import { releasesApiUrl } from '@/utils/release-source';
 const props = defineProps<{ installedVersion?: string }>();
 const { t } = useI18n();
 const releases = ref<ChangelogEntry[]>([]);
@@ -19,7 +20,7 @@ async function load(remote = false) {
   failed.value = false;
   try {
     const response = await fetch(
-      remote ? 'https://api.github.com/repos/Nonary/Vibepollo/releases' : '/assets/changelog.json',
+      remote ? releasesApiUrl : '/assets/changelog.json',
       { headers: { Accept: 'application/json' }, credentials: 'omit' },
     );
     if (!response.ok) throw new Error('releases-unavailable');

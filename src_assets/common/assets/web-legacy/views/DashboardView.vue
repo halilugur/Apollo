@@ -157,7 +157,7 @@
                     strong
                     size="small"
                     class="w-full justify-center sm:w-auto"
-                    href="https://github.com/Nonary/Vibepollo/issues/new?template=bug_report.yml"
+                    :href="bugReportUrl"
                     target="_blank"
                     rel="noopener noreferrer"
                   >
@@ -558,6 +558,7 @@ import {
   dismissUpdate,
   type UpdateRelease,
 } from '../../web/utils/updates';
+import { releasesPageUrl, repositoryUrl } from '../../web/utils/release-source';
 import { useConfigStore } from '@/stores/config';
 import { useAuthStore } from '@/stores/auth';
 import { useAppsStore } from '@/stores/apps';
@@ -577,10 +578,9 @@ const availableVersion = computed(() => {
 });
 const availableReleaseUrl = computed(() => {
   const url = availableUpdate.value?.url;
-  return url?.startsWith('https://github.com/Nonary/Vibepollo/releases/')
-    ? url
-    : 'https://github.com/Nonary/Vibepollo/releases';
+  return url?.startsWith(`${releasesPageUrl}/`) ? url : releasesPageUrl;
 });
+const bugReportUrl = `${repositoryUrl}/issues/new?template=bug_report.yml`;
 const notifyPreReleases = ref(true);
 const installedUpdateVersion = ref('');
 const updateLoading = ref(false);

@@ -5,6 +5,7 @@ import { apiGet } from '@/api/client';
 import { AppButton, InlineAlert } from '@/components/ui';
 import { useSystemStore } from '@/stores/system';
 import type { ChangelogEntry } from '@/utils/changelog';
+import { releasesPageUrl } from '@/utils/release-source';
 import {
   selectAvailableUpdate,
   fetchUpdateReleases,
@@ -91,9 +92,7 @@ function dismiss(): void {
     >
       <a
         :href="
-          available.url?.startsWith('https://github.com/Nonary/Vibepollo/releases/')
-            ? available.url
-            : 'https://github.com/Nonary/Vibepollo/releases'
+          available.url?.startsWith(`${releasesPageUrl}/`) ? available.url : releasesPageUrl
         "
         target="_blank"
         rel="noopener noreferrer"

@@ -5,6 +5,7 @@ import {
   type ChangelogEntry,
   type GitHubReleaseLike,
 } from './changelog.ts';
+import { releasesApiUrl } from './release-source.ts';
 
 export interface UpdateRelease extends GitHubReleaseLike {
   assets?: { name?: string; state?: string; size?: number }[];
@@ -234,7 +235,7 @@ export async function fetchUpdateReleases(
   let complete = false;
   for (let page = 1; page <= 10; page++) {
     const response = await fetch(
-      `https://api.github.com/repos/Nonary/Vibepollo/releases?per_page=100&page=${page}`,
+      `${releasesApiUrl}?per_page=100&page=${page}`,
       { headers: { Accept: 'application/vnd.github+json' }, credentials: 'omit', signal },
     );
     if (!response.ok) throw new Error('releases-unavailable');

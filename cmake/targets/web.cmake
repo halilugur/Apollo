@@ -35,6 +35,16 @@ list(REMOVE_DUPLICATES SUNSHINE_WEB_SOURCES)
 
 find_program(SUNSHINE_NPM_EXECUTABLE NAMES npm.cmd npm)
 
+# A fork that points the host's update check at its own repository (SUNSHINE_REPO_OWNER
+# and SUNSHINE_REPO_NAME) gets the same repository in the browser interface, so that the
+# interface does not offer upstream's builds as updates. Upstream builds keep the
+# interface's built-in default.
+set(SUNSHINE_WEB_RELEASE_REPOSITORY_ENV "")
+if(NOT "${SUNSHINE_REPO_OWNER}/${SUNSHINE_REPO_NAME}" STREQUAL "Nonary/vibepollo")
+    set(SUNSHINE_WEB_RELEASE_REPOSITORY_ENV
+        "VITE_RELEASE_REPOSITORY=${SUNSHINE_REPO_OWNER}/${SUNSHINE_REPO_NAME}")
+endif()
+
 # web_ui depends on both entrypoints so deleting either rebuilds the bundle.
 # Makefile generators need a build rule for each dependency, not BYPRODUCTS.
 if(SUNSHINE_NPM_EXECUTABLE)
@@ -48,10 +58,12 @@ if(SUNSHINE_NPM_EXECUTABLE)
         COMMAND "${CMAKE_COMMAND}" -E chdir "${SUNSHINE_LEGACY_WEB_SOURCE_DIR}"
                 "${CMAKE_COMMAND}" -E env
                 "SUNSHINE_LEGACY_WEB_OUTPUT_DIR=${SUNSHINE_LEGACY_WEB_OUTPUT_DIR}"
+                ${SUNSHINE_WEB_RELEASE_REPOSITORY_ENV}
                 "${SUNSHINE_NPM_EXECUTABLE}" run build
         COMMAND "${SUNSHINE_NPM_EXECUTABLE}" ci --ignore-scripts --no-audit --no-fund --prefer-offline
         COMMAND "${CMAKE_COMMAND}" -E env
                 "SUNSHINE_WEB_OUTPUT_DIR=${SUNSHINE_WEB_OUTPUT_DIR}"
+                ${SUNSHINE_WEB_RELEASE_REPOSITORY_ENV}
                 "${SUNSHINE_NPM_EXECUTABLE}" run build
         COMMAND "${CMAKE_COMMAND}" -E touch "${SUNSHINE_WEB_STAMP}"
         WORKING_DIRECTORY "${SUNSHINE_WEB_SOURCE_DIR}"
