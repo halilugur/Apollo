@@ -100,6 +100,7 @@ dependencies=(
   "mingw-w64-ucrt-x86_64-curl-winssl"
   "mingw-w64-ucrt-x86_64-doxygen"  # Optional, for docs... better to install official Doxygen
   "mingw-w64-ucrt-x86_64-graphviz"  # Optional, for docs
+  "mingw-w64-ucrt-x86_64-libatomic"  # Not part of the toolchain group since gcc-16
   "mingw-w64-ucrt-x86_64-MinHook"
   "mingw-w64-ucrt-x86_64-miniupnpc"
   "mingw-w64-ucrt-x86_64-nsis"
@@ -107,7 +108,7 @@ dependencies=(
   "mingw-w64-ucrt-x86_64-openssl"
   "mingw-w64-ucrt-x86_64-opus"
   "mingw-w64-ucrt-x86_64-toolchain"
-  "mingw-w64-ucrt-x86_64-nlohmann_json"
+  "mingw-w64-ucrt-x86_64-nlohmann-json"
 )
 pacman -S "${dependencies[@]}"
 ```
@@ -144,6 +145,17 @@ ninja -C build
 > Available build options can be found in
 > [options.cmake](https://github.com/LizardByte/Sunshine/blob/master/cmake/prep/options.cmake).
 
+#### Windows build script
+On Windows, the script `scripts/windows_build.sh` configures, builds, tests and packages Apollo in one go.
+Run it from the "MSYS2 UCRT64" shell:
+
+```bash
+BUILD_VERSION=0.4.9 bash scripts/windows_build.sh
+```
+
+Individual steps can be selected with `configure`, `build`, `test` and `package`, e.g.
+`bash scripts/windows_build.sh build test`. A development version (`0.0.0`) is built when `BUILD_VERSION` is not set.
+
 ### Package
 
 @tabs{
@@ -169,6 +181,11 @@ ninja -C build
       ```}
   }}
 }
+
+> [!NOTE]
+> The SudoVDA driver binaries (`SudoVDA.dll` and `nefconc.exe`) are not tracked in the repository. Before packaging
+> for Windows, they have to be placed into `src_assets/windows/drivers/sudovda`, e.g. by copying them from the
+> `drivers\sudovda` directory of an existing Apollo installation. Packaging fails if they are missing.
 
 ### Remote Build
 It may be beneficial to build remotely in some cases. This will enable easier building on different operating systems.
