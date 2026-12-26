@@ -8,7 +8,10 @@
  #define BOOST_PROCESS_VERSION 1
 #endif
 // standard includes
+#include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -28,6 +31,7 @@
 #include "crypto.h"
 #include "display_device.h"
 #include "file_handler.h"
+#include "globals.h"
 #include "logging.h"
 #include "platform/common.h"
 #include "process.h"
@@ -60,17 +64,84 @@ namespace proc {
   std::string terminate_app_id_str;
 
 #ifdef _WIN32
-  VDISPLAY::DRIVER_STATUS vDisplayDriverStatus = VDISPLAY::DRIVER_STATUS::UNKNOWN;
+  std::atomic<VDISPLAY::DRIVER_STATUS> vDisplayDriverStatus = VDISPLAY::DRIVER_STATUS::UNKNOWN;
+
+  namespace {
+    // Opening the driver can take a while when its device has to be restarted first
+    std::mutex vdisplay_init_mutex;
+    // When the driver was last reopened without being asked to, guarded by vdisplay_init_mutex
+    std::vector<std::chrono::steady_clock::time_point> vdisplay_reopen_times;
+
+    /**
+     * @brief Check whether the driver may be reopened on our own initiative.
+     *
+     * A driver that keeps dying must not turn into an endless reopen loop, so this is limited to
+     * a few times per 10 minutes. A launch still tries to open the driver whenever it needs it.
+     */
+    bool may_reopen_vdisplay_driver() {
+      const auto now = std::chrono::steady_clock::now();
+
+      std::lock_guard lock {vdisplay_init_mutex};
+      std::erase_if(vdisplay_reopen_times, [&now](const auto &time) {
+        return now - time > 10min;
+      });
+
+      if (vdisplay_reopen_times.size() >= 3) {
+        return false;
+      }
+
+      vdisplay_reopen_times.push_back(now);
+      return true;
+    }
+  }  // namespace
 
   void onVDisplayWatchdogFailed() {
     vDisplayDriverStatus = VDISPLAY::DRIVER_STATUS::WATCHDOG_FAILED;
     VDISPLAY::closeVDisplayDevice();
   }
 
+  void initVDisplayDriver();
+
+  /**
+   * @brief Called when the driver stopped answering while it was in use.
+   */
+  void onVDisplayPingFailed() {
+    BOOST_LOG(warning) << "Virtual display driver stopped responding"sv;
+    onVDisplayWatchdogFailed();
+
+    if (!may_reopen_vdisplay_driver()) {
+      BOOST_LOG(warning) << "Virtual display driver failed repeatedly, it will be opened again when a client needs it"sv;
+      return;
+    }
+
+    // Get the driver back now, so the next client does not have to wait for it
+    std::thread([shutdown_event = mail::man->event<bool>(mail::shutdown)]() {
+      // Windows needs a moment to notice the failure itself. Leave the driver alone when we are shutting down.
+      if (shutdown_event->view(2s)) {
+        return;
+      }
+
+      initVDisplayDriver();
+
+      if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+        BOOST_LOG(info) << "Virtual display driver is available again"sv;
+      } else {
+        BOOST_LOG(warning) << "Virtual display driver is still unavailable"sv;
+      }
+    }).detach();
+  }
+
   void initVDisplayDriver() {
+    std::lock_guard lock {vdisplay_init_mutex};
+
+    if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+      // Another thread got here first
+      return;
+    }
+
     vDisplayDriverStatus = VDISPLAY::openVDisplayDevice();
     if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
-      if (!VDISPLAY::startPingThread(onVDisplayWatchdogFailed)) {
+      if (!VDISPLAY::startPingThread(onVDisplayPingFailed)) {
         onVDisplayWatchdogFailed();
         return;
       }
@@ -759,7 +830,12 @@ namespace proc {
 
     bool used_virtual_display = vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK && _launch_session && _launch_session->virtual_display;
     if (used_virtual_display) {
-      if (VDISPLAY::removeVirtualDisplay(_launch_session->display_guid)) {
+      // The removal waits for the driver to be done with the display. That takes no time for a display
+      // that has been in use, but it must not hold up a shutdown for a display that was just created.
+      const bool shutting_down = mail::man->event<bool>(mail::shutdown)->peek();
+      const auto max_wait = shutting_down ? VDISPLAY::shutdown_removal_wait : VDISPLAY::default_removal_wait;
+
+      if (VDISPLAY::removeVirtualDisplay(_launch_session->display_guid, max_wait)) {
         BOOST_LOG(info) << "Virtual Display removed successfully";
       } else if (this->virtual_display) {
         BOOST_LOG(warning) << "Virtual Display remove failed";

@@ -390,7 +390,10 @@ int main(int argc, char *argv[]) {
         }
       }
 
+      // This waits until the driver is done setting up the display. Removing it any earlier crashes
+      // the driver, most likely right after boot when everything takes longer than usual.
       VDISPLAY::removeVirtualDisplay(*probe_guid);
+      BOOST_LOG(info) << "Temporary virtual display removed"sv;
     } else if (!allow_probing) {
       BOOST_LOG(error) << "Video failed to find working encoder: probe failed and virtual display driver isn't initialized"sv;
     }

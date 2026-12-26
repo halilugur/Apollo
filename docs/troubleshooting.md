@@ -235,6 +235,23 @@ permissions on the disk.
 ### Stuttering
 If you experience stuttering using NVIDIA, try disabling `vsync:fast` in the NVIDIA Control Panel.
 
+### Virtual display is missing after a restart
+The virtual display driver (SudoVDA 1.10) crashes when a display is removed while the driver is still setting it up.
+The first display after the driver has started takes seconds to set up, so this is most likely to happen right after
+Windows has started, when Apollo creates a temporary display to probe the encoders.
+
+Apollo holds back the removal of a virtual display until the driver is done with it. The log contains
+`Holding back the removal of the virtual display` when it had to wait.
+
+Should the driver crash anyway, Windows restarts it by itself a few times. Once it gives up, the device is listed as
+failed (code 43) in the Device Manager. Apollo restarts the device the next time it needs the driver and writes
+`Restarting the virtual display driver device` to the log. To do the same by hand, run the following command as
+administrator and restart the Apollo service afterwards:
+
+```bash
+pnputil /restart-device "ROOT\DISPLAY\0000"
+```
+
 <div class="section_buttons">
 
 | Previous      |                    Next |

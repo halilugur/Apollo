@@ -13,6 +13,7 @@
 #endif
 
 // standard includes
+#include <atomic>
 #include <optional>
 #include <unordered_map>
 
@@ -43,7 +44,8 @@ namespace proc {
   using file_t = util::safe_ptr_v2<FILE, int, fclose>;
 
 #ifdef _WIN32
-  extern VDISPLAY::DRIVER_STATUS vDisplayDriverStatus;
+  // Written by the thread that watches the driver as well as by the threads that open it
+  extern std::atomic<VDISPLAY::DRIVER_STATUS> vDisplayDriverStatus;
 #endif
 
   typedef config::prep_cmd_t cmd_t;

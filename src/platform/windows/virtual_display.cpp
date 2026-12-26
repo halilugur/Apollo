@@ -1,5 +1,12 @@
 #include <windows.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <vector>
 #include <setupapi.h>
 #include <initguid.h>
@@ -12,15 +19,66 @@
 #include <physicalmonitorenumerationapi.h>
 #include <dxgi1_6.h>
 
+#include "src/logging.h"
 #include "virtual_display.h"
 
 using namespace SUDOVDA;
+using namespace std::literals;
 
 namespace VDISPLAY {
 // {dff7fd29-5b75-41d1-9731-b32a17a17104}
 // static const GUID DEFAULT_DISPLAY_GUID = { 0xdff7fd29, 0x5b75, 0x41d1, { 0x97, 0x31, 0xb3, 0x2a, 0x17, 0xa1, 0x71, 0x04 } };
 
 HANDLE SUDOVDA_DRIVER_HANDLE = INVALID_HANDLE_VALUE;
+
+namespace {
+	using guard_clock = removal_guard_t::clock;
+
+	struct display_record_t {
+		removal_guard_t guard;
+		VIRTUAL_DISPLAY_ADD_OUT target {};
+	};
+
+	using display_key_t = std::array<uint8_t, sizeof(GUID)>;
+
+	// Serialises everything that talks to the driver or changes the display configuration, so
+	// a display can never be removed while another thread is reconfiguring it.
+	std::recursive_mutex driver_mutex;
+	std::map<display_key_t, display_record_t> displays;
+	std::atomic<guard_clock::rep> last_display_change {0};
+
+	display_key_t displayKey(const GUID& guid) {
+		display_key_t key;
+		std::memcpy(key.data(), &guid, sizeof(GUID));
+		return key;
+	}
+
+	guard_clock::time_point lastDisplayChange() {
+		return guard_clock::time_point {guard_clock::duration {last_display_change.load()}};
+	}
+
+	void noteDisplayChange() {
+		last_display_change.store(guard_clock::now().time_since_epoch().count());
+	}
+
+	// Defined further down, next to the rest of the driver state
+	void noteDriverReady();
+
+	// Held while the display configuration is being changed.
+	class display_change_scope_t {
+	public:
+		display_change_scope_t():
+				lock {driver_mutex} {}
+
+		~display_change_scope_t() {
+			noteDisplayChange();
+			noteDriverReady();
+		}
+
+	private:
+		std::lock_guard<std::recursive_mutex> lock;
+	};
+}
 
 // START ISOLATED DISPLAY DECLARATIONS
 struct positionwidthheight;
@@ -62,6 +120,8 @@ LONG getDeviceSettings(const wchar_t* deviceName, DEVMODEW& devMode) {
 }
 
 LONG changeDisplaySettings2(const wchar_t* deviceName, int width, int height, int refresh_rate, bool bApplyIsolated) {
+	display_change_scope_t change_scope;
+
 	UINT32 pathCount = 0;
 	UINT32 modeCount = 0;
 	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount)) {
@@ -263,6 +323,8 @@ LONG changeDisplaySettings2(const wchar_t* deviceName, int width, int height, in
 }
 
 LONG changeDisplaySettings(const wchar_t* deviceName, int width, int height, int refresh_rate) {
+	display_change_scope_t change_scope;
+
 	DEVMODEW devMode = {};
 	devMode.dmSize = sizeof(devMode);
 
@@ -328,6 +390,8 @@ std::wstring getPrimaryDisplay() {
 }
 
 bool setPrimaryDisplay(const wchar_t* primaryDeviceName) {
+	display_change_scope_t change_scope;
+
 	DEVMODEW primaryDevMode{};
 	if (!getDeviceSettings(primaryDeviceName, primaryDevMode)) {
 		return false;
@@ -516,6 +580,8 @@ bool getDisplayHDR(const LUID& adapterLuid, const wchar_t* displayName) {
 }
 
 bool setDisplayHDR(const LUID& adapterId, const uint32_t& targetId, bool enableAdvancedColor) {
+	display_change_scope_t change_scope;
+
 	DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE setHdrInfo = {};
 	setHdrInfo.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
 	setHdrInfo.header.size = sizeof(setHdrInfo);
@@ -549,7 +615,318 @@ bool setDisplayHDRByName(const wchar_t* displayName, bool enableAdvancedColor) {
 	return setDisplayHDR(adapterId, targetId, enableAdvancedColor);
 }
 
+bool driver_device_t::running() const {
+	return installed && (status & DN_STARTED) && !(status & DN_HAS_PROBLEM);
+}
+
+removal_guard_t::clock::time_point earliestSafeRemoval(const removal_guard_t& guard) {
+	// Changing the mode or HDR state replaces the swap chain
+	const auto after_change = guard.last_change + removal_change_settle;
+
+	if (!guard.active_since) {
+		// The display is not part of the desktop, so there is no swap chain yet. Windows may still
+		// be busy activating it, which is when the driver would start setting one up.
+		return std::max(guard.created + removal_inactive_max_wait, after_change);
+	}
+
+	auto earliest = *guard.active_since + removal_active_settle;
+
+	// The first swap chain after the driver (re)started takes much longer than the later ones
+	earliest = std::max(
+		earliest,
+		guard.driver_ready_since ? *guard.driver_ready_since + removal_driver_ready_settle : *guard.active_since + removal_driver_ready_max_wait
+	);
+
+	return std::max(earliest, after_change);
+}
+
+namespace {
+	// SudoVDA does not tell its clients when a swap chain is in place. The only trace it leaves is a
+	// named event it creates at the end of its swap chain callback (meant for cursor updates and never
+	// closed), so the event exists from the first completed setup until the driver host process ends.
+	// Only its existence matters here, access to it is not needed.
+	constexpr wchar_t DRIVER_READY_MARKER[] = L"Global\\arbitraryMouseEventName";
+
+	// Set when a driver never showed the marker for a display that was in use the whole time.
+	// Guarded by driver_mutex.
+	bool driver_ready_marker_missing = false;
+	// When the marker was first seen since the driver was opened. Guarded by driver_mutex.
+	std::optional<guard_clock::time_point> driver_ready_seen;
+
+	bool isDriverSwapChainReady() {
+		if (driver_ready_marker_missing) {
+			return true;
+		}
+
+		const HANDLE marker = OpenEventW(SYNCHRONIZE, FALSE, DRIVER_READY_MARKER);
+		if (marker) {
+			CloseHandle(marker);
+			return true;
+		}
+
+		return GetLastError() == ERROR_ACCESS_DENIED;
+	}
+
+	// The earlier the marker is noticed, the less a later removal has to assume about its age
+	const std::optional<guard_clock::time_point>& observeDriverReady() {
+		if (!driver_ready_seen && isDriverSwapChainReady()) {
+			driver_ready_seen = guard_clock::now();
+		}
+
+		return driver_ready_seen;
+	}
+
+	void noteDriverReady() {
+		observeDriverReady();
+	}
+
+	bool isTargetActive(const VIRTUAL_DISPLAY_ADD_OUT& target) {
+		UINT32 pathCount = 0;
+		UINT32 modeCount = 0;
+		if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
+			return false;
+		}
+
+		std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+		std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+		if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
+			return false;
+		}
+
+		return std::any_of(paths.begin(), paths.begin() + pathCount, [&target](const DISPLAYCONFIG_PATH_INFO& path) {
+			return path.targetInfo.id == target.TargetId &&
+				path.targetInfo.adapterId.LowPart == target.AdapterLuid.LowPart &&
+				path.targetInfo.adapterId.HighPart == target.AdapterLuid.HighPart;
+		});
+	}
+
+	// Blocks until the display can be removed without the driver still being busy setting it up
+	void waitUntilSafeToRemove(display_record_t& record, std::chrono::milliseconds max_wait) {
+		const auto started = guard_clock::now();
+		const auto deadline = started + max_wait;
+		auto next_ping = started + 1s;
+		bool waited = false;
+
+		for (;;) {
+			const auto now = guard_clock::now();
+			auto& guard = record.guard;
+
+			if (!guard.active_since && isTargetActive(record.target)) {
+				guard.active_since = now;
+			}
+			if (!guard.driver_ready_since) {
+				guard.driver_ready_since = observeDriverReady();
+			}
+			guard.last_change = std::max(guard.last_change, lastDisplayChange());
+
+			const auto earliest = earliestSafeRemoval(guard);
+			if (now >= earliest) {
+				if (guard.active_since && !guard.driver_ready_since) {
+					// In use for the whole wait without the marker showing up: this driver does not have it
+					driver_ready_marker_missing = true;
+				}
+				break;
+			}
+
+			if (now >= deadline) {
+				BOOST_LOG(warning) << "Removing the virtual display although the driver may still be setting it up"sv;
+				break;
+			}
+
+			if (!waited) {
+				waited = true;
+				BOOST_LOG(info) << "Holding back the removal of the virtual display until the driver has finished setting it up"sv;
+			}
+
+			// There is nothing to wait for when the driver is gone
+			if (now >= next_ping) {
+				if (!PingDriver(SUDOVDA_DRIVER_HANDLE)) {
+					BOOST_LOG(warning) << "The virtual display driver stopped responding while a display removal was pending"sv;
+					break;
+				}
+				next_ping = now + 1s;
+			}
+
+			const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(std::min(earliest, deadline) - now);
+			Sleep((DWORD) std::clamp<long long>(remaining.count(), 1, 100));
+		}
+
+		if (waited) {
+			const auto held_back = std::chrono::duration_cast<std::chrono::milliseconds>(guard_clock::now() - started);
+			BOOST_LOG(info) << "The removal of the virtual display was held back for "sv << held_back.count() << " ms"sv;
+		}
+	}
+
+	// Owns a device information set that is positioned on the SudoVDA adapter device
+	struct driver_devinfo_t {
+		HDEVINFO set = INVALID_HANDLE_VALUE;
+		SP_DEVINFO_DATA data {};
+
+		driver_devinfo_t() = default;
+		driver_devinfo_t(const driver_devinfo_t&) = delete;
+		driver_devinfo_t& operator=(const driver_devinfo_t&) = delete;
+
+		~driver_devinfo_t() {
+			if (set != INVALID_HANDLE_VALUE) {
+				SetupDiDestroyDeviceInfoList(set);
+			}
+		}
+	};
+
+	bool findDriverDevice(driver_devinfo_t& dev) {
+		// The adapter is a root enumerated device of the display class. A device that failed to
+		// start or whose driver crashed is still present, it only is not running.
+		dev.set = SetupDiGetClassDevsA(&SUVDA_CLASS_GUID, "ROOT", nullptr, DIGCF_PRESENT);
+		if (dev.set == INVALID_HANDLE_VALUE) {
+			return false;
+		}
+
+		dev.data.cbSize = sizeof(SP_DEVINFO_DATA);
+		for (DWORD index = 0; SetupDiEnumDeviceInfo(dev.set, index, &dev.data); ++index) {
+			// A list of strings that ends with an empty one, keep room for that terminator
+			char hardware_ids[512] {};
+			if (!SetupDiGetDeviceRegistryPropertyA(dev.set, &dev.data, SPDRP_HARDWAREID, nullptr, (PBYTE) hardware_ids, sizeof(hardware_ids) - 2, nullptr)) {
+				continue;
+			}
+
+			for (const char* id = hardware_ids; *id; id += strlen(id) + 1) {
+				if (_stricmp(id, SUVDA_HARDWARE_ID) == 0) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	// Same operation as `pnputil /restart-device`: tear down what is left of the device stack and
+	// start the device again.
+	bool restartDriverDevice() {
+		driver_devinfo_t dev;
+		if (!findDriverDevice(dev)) {
+			return false;
+		}
+
+		SP_PROPCHANGE_PARAMS params {};
+		params.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+		params.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
+		params.StateChange = DICS_PROPCHANGE;
+		params.Scope = DICS_FLAG_GLOBAL;
+		params.HwProfile = 0;
+
+		if (!SetupDiSetClassInstallParamsA(dev.set, &dev.data, &params.ClassInstallHeader, sizeof(params)) ||
+				!SetupDiChangeState(dev.set, &dev.data)) {
+			BOOST_LOG(error) << "Restarting the virtual display driver device failed with error "sv << GetLastError();
+			return false;
+		}
+
+		SP_DEVINSTALL_PARAMS_A install_params {};
+		install_params.cbSize = sizeof(install_params);
+		if (SetupDiGetDeviceInstallParamsA(dev.set, &dev.data, &install_params) && (install_params.Flags & (DI_NEEDRESTART | DI_NEEDREBOOT))) {
+			BOOST_LOG(error) << "Windows wants a reboot before the virtual display driver device can run again"sv;
+			return false;
+		}
+
+		return true;
+	}
+
+	bool waitForDriverDevice(std::chrono::milliseconds timeout) {
+		const auto deadline = guard_clock::now() + timeout;
+		for (;;) {
+			if (getDriverDevice().running()) {
+				return true;
+			}
+			if (guard_clock::now() >= deadline) {
+				return false;
+			}
+			Sleep(250);
+		}
+	}
+
+	// Brings the adapter device back when Windows has stopped it, which is what happens after the
+	// driver crashed more often than Windows is willing to restart it by itself.
+	bool recoverDriverDevice(const driver_device_t& device) {
+		// Guarded by driver_mutex
+		static bool attempted = false;
+		static guard_clock::time_point last_attempt;
+
+		BOOST_LOG(warning) << "The virtual display driver device ["sv << device.instance_id << "] is not running (status 0x"sv
+											 << std::hex << device.status << std::dec << ", problem code "sv << device.problem << ')';
+
+		if (attempted && guard_clock::now() - last_attempt < 30s) {
+			BOOST_LOG(warning) << "Not restarting the virtual display driver device again so soon after the last attempt"sv;
+			return false;
+		}
+		attempted = true;
+		last_attempt = guard_clock::now();
+
+		// Windows restarts a crashed driver by itself a few times, do not get in its way
+		if (waitForDriverDevice(10s)) {
+			BOOST_LOG(info) << "The virtual display driver device came back by itself"sv;
+			return true;
+		}
+
+		BOOST_LOG(info) << "Restarting the virtual display driver device"sv;
+		if (!restartDriverDevice()) {
+			return false;
+		}
+
+		if (!waitForDriverDevice(10s)) {
+			const auto state = getDriverDevice();
+			BOOST_LOG(error) << "The virtual display driver device did not start again (status 0x"sv
+											 << std::hex << state.status << std::dec << ", problem code "sv << state.problem << ')';
+			return false;
+		}
+
+		BOOST_LOG(info) << "The virtual display driver device is running again"sv;
+		return true;
+	}
+
+	bool openDriverHandle(std::chrono::milliseconds timeout) {
+		const auto deadline = guard_clock::now() + timeout;
+		DWORD retryInterval = 20;
+		for (;;) {
+			SUDOVDA_DRIVER_HANDLE = OpenDevice(&SUVDA_INTERFACE_GUID);
+			if (SUDOVDA_DRIVER_HANDLE != INVALID_HANDLE_VALUE) {
+				return true;
+			}
+			if (guard_clock::now() >= deadline) {
+				return false;
+			}
+			Sleep(retryInterval);
+			retryInterval = std::min<DWORD>(retryInterval * 2, 320);
+		}
+	}
+}
+
+driver_device_t getDriverDevice() {
+	driver_device_t device;
+
+	driver_devinfo_t dev;
+	if (!findDriverDevice(dev)) {
+		return device;
+	}
+
+	device.installed = true;
+
+	char instance_id[MAX_DEVICE_ID_LEN] {};
+	if (CM_Get_Device_IDA(dev.data.DevInst, instance_id, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) {
+		device.instance_id = instance_id;
+	}
+
+	ULONG status = 0;
+	ULONG problem = 0;
+	if (CM_Get_DevNode_Status(&status, &problem, dev.data.DevInst, 0) == CR_SUCCESS) {
+		device.status = status;
+		device.problem = problem;
+	}
+
+	return device;
+}
+
 void closeVDisplayDevice() {
+	std::lock_guard lock {driver_mutex};
+
 	if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
 		return;
 	}
@@ -560,20 +937,32 @@ void closeVDisplayDevice() {
 }
 
 DRIVER_STATUS openVDisplayDevice() {
-	uint32_t retryInterval = 20;
-	while (true) {
-		SUDOVDA_DRIVER_HANDLE = OpenDevice(&SUVDA_INTERFACE_GUID);
-		if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
-			if (retryInterval > 320) {
-				printf("[SUDOVDA] Open device failed!\n");
-				return DRIVER_STATUS::FAILED;
-			}
-			retryInterval *= 2;
-			Sleep(retryInterval);
-			continue;
+	std::lock_guard lock {driver_mutex};
+
+	// A handle to a dead device keeps Windows from tearing it down and starting it again
+	closeVDisplayDevice();
+
+	// Whatever displays an earlier driver instance had are gone with it
+	displays.clear();
+	driver_ready_marker_missing = false;
+	driver_ready_seen.reset();
+
+	if (!openDriverHandle(1200ms)) {
+		const auto device = getDriverDevice();
+		if (!device.installed) {
+			printf("[SUDOVDA] Open device failed!\n");
+			return DRIVER_STATUS::FAILED;
 		}
 
-		break;
+		if (!device.running() && !recoverDriverDevice(device)) {
+			return DRIVER_STATUS::FAILED;
+		}
+
+		// The device interface shows up a moment after the device has started
+		if (!openDriverHandle(5s)) {
+			BOOST_LOG(warning) << "The virtual display driver device is running, but it cannot be opened"sv;
+			return DRIVER_STATUS::FAILED;
+		}
 	}
 
 	if (!CheckProtocolCompatible(SUDOVDA_DRIVER_HANDLE)) {
@@ -622,6 +1011,9 @@ bool startPingThread(std::function<void()> failCb) {
 }
 
 bool setRenderAdapterByName(const std::wstring& adapterName) {
+	// Switching the render adapter makes the driver abandon its swap chains
+	display_change_scope_t change_scope;
+
 	if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
 		return false;
 	}
@@ -661,9 +1053,14 @@ std::wstring createVirtualDisplay(
 	uint32_t fps,
 	const GUID& guid
 ) {
+	std::lock_guard lock {driver_mutex};
+
 	if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
 		return std::wstring();
 	}
+
+	// Has to be checked first: adding the display is what makes the driver set up a swap chain
+	const auto driver_ready = observeDriverReady();
 
 	VIRTUAL_DISPLAY_ADD_OUT output;
 	if (!AddVirtualDisplay(SUDOVDA_DRIVER_HANDLE, width, height, fps, guid, s_client_name, s_client_uid, output)) {
@@ -671,16 +1068,34 @@ std::wstring createVirtualDisplay(
 		return std::wstring();
 	}
 
-	uint32_t retryInterval = 20;
+	// Track the display from the moment the driver has it, whether or not Windows activates it in time.
+	// The driver hands back the existing display when the id is already in use, but it may as well
+	// have dropped that one in the meantime, so every add counts as a new display.
+	auto& record = displays[displayKey(guid)];
+	record = {};
+	record.target = output;
+	record.guard.created = guard_clock::now();
+	record.guard.last_change = record.guard.created;
+	record.guard.driver_ready_since = driver_ready;
+	if (!driver_ready) {
+		BOOST_LOG(info) << "First virtual display since the driver started, setting it up takes a little longer"sv;
+	}
+	noteDisplayChange();
+
+	// Windows needs a moment to make the display part of the desktop, more so right after boot
+	const auto name_deadline = record.guard.created + 3s;
+	DWORD retryInterval = 20;
 	wchar_t deviceName[CCHDEVICENAME]{};
 	while (!GetAddedDisplayName(output, deviceName)) {
-		Sleep(retryInterval);
-		if (retryInterval > 320) {
+		if (guard_clock::now() >= name_deadline) {
 			printf("[SUDOVDA] Cannot get name for newly added virtual display!\n");
 			return std::wstring();
 		}
-		retryInterval *= 2;
+		Sleep(retryInterval);
+		retryInterval = std::min<DWORD>(retryInterval * 2, 320);
 	}
+
+	record.guard.active_since = guard_clock::now();
 
 	wprintf(L"[SUDOVDA] Virtual display added successfully: %ls\n", deviceName);
 	printf("[SUDOVDA] Configuration: W: %d, H: %d, FPS: %d\n", width, height, fps);
@@ -688,17 +1103,29 @@ std::wstring createVirtualDisplay(
 	return std::wstring(deviceName);
 }
 
-bool removeVirtualDisplay(const GUID& guid) {
+bool removeVirtualDisplay(const GUID& guid, std::chrono::milliseconds max_wait) {
+	std::lock_guard lock {driver_mutex};
+
+	const auto key = displayKey(guid);
+
 	if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
+		displays.erase(key);
 		return false;
 	}
 
-	if (RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE, guid)) {
-		printf("[SUDOVDA] Virtual display removed successfully.\n");
-		return true;
-	} else {
-		return false;
+	if (auto it = displays.find(key); it != displays.end()) {
+		waitUntilSafeToRemove(it->second, max_wait);
+		displays.erase(it);
 	}
+
+	const bool removed = RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE, guid);
+	noteDisplayChange();
+
+	if (removed) {
+		printf("[SUDOVDA] Virtual display removed successfully.\n");
+	}
+
+	return removed;
 }
 
 // START ISOLATED DISPLAY METHODS
