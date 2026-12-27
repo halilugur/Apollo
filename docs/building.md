@@ -287,7 +287,7 @@ to compile the bundled Playnite plugin. It is also used when creating a WiX inst
 Ensure [git](https://git-scm.com) is installed on your system, then clone the repository using the following command:
 
 ```bash
-git clone https://github.com/ClassicOldSong/Apollo.git --recurse-submodules
+git clone https://github.com/halilugur/Apollo.git --recurse-submodules
 cd Apollo
 mkdir build
 ```
@@ -302,6 +302,70 @@ ninja -C build
 > [!TIP]
 > Available build options can be found in
 > [options.cmake](https://github.com/LizardByte/Sunshine/blob/master/cmake/prep/options.cmake).
+
+#### Windows build script
+
+`scripts/windows_build.sh` runs the steps of this page with the options a Windows build needs.
+Run it from an MSYS2 UCRT64 shell that has the dependencies listed above:
+
+```bash
+export BUILD_VERSION=1.0.0
+scripts/windows_build.sh configure build test
+scripts/windows_build.sh package installer
+```
+
+`package` builds the MSI and `installer` the setup program around it; both end up in
+`build/cpack_artifacts`. Its settings come from the environment and are listed at the top of the
+script. The ones you are most likely to need:
+
+| Variable                   | Purpose                                                                 |
+|:---------------------------|:------------------------------------------------------------------------|
+| `BUILD_VERSION`            | Version to build. Required.                                             |
+| `JOBS`                     | Parallel compile jobs. The default allows 3 GB of free memory per job.  |
+| `REPO_OWNER`, `REPO_NAME`  | Repository whose releases the build offers as updates (see below).      |
+| `WIX`                      | Root of WiX Toolset 3.14, if it is not installed system-wide.           |
+| `WEBRTC_ROOT`              | Folder of the pinned WebRTC package. Enables streaming to a browser.    |
+
+Things that are easy to trip over:
+
+* **The .NET SDK, not only the runtime.** Windows ships a `dotnet.exe` that can only run
+  programs. The Playnite plugin needs the SDK; the script checks for it before it configures.
+* **Memory.** The largest sources take 2 to 3 GB each to compile. With one job per processor the
+  compiler can fail with `cc1plus.exe: out of memory`; lower `JOBS` if that happens.
+* **Boost.** When MSYS2's `boost` package is not installed, CMake downloads and builds the Boost
+  version this project pins. Both setups work.
+* **WebRTC.** Fetch the pinned package once and point `WEBRTC_ROOT` at it:
+
+  ```powershell
+  .\scripts\download_webrtc_release.ps1 -ManifestPath .\third-party\webrtc-artifacts\windows-x64.json -OutDir C:\deps\webrtc
+  ```
+
+* **File versions.** The fixed file version of the Windows binaries counts two-minute steps from
+  the tag of the version being built (`v1.0.0`) or, when there is no such tag, from the commit
+  that is checked out. A build directory remembers the last value and refuses to go backwards,
+  which is what happens after a new commit without a tag:
+  `current timed revision 1 is older than cached revision ...`. Create the tag before you build a
+  release, or delete `build/generated_versioninfo` and configure again.
+
+#### Building a fork
+
+A build that you publish yourself should not send its users to another project's installers.
+Set `REPO_OWNER` and `REPO_NAME` (`SUNSHINE_REPO_OWNER` and `SUNSHINE_REPO_NAME` in CMake) to
+the GitHub repository that holds your releases. The host's update check, the update notice and
+the release notes of both web interfaces, and their "report a bug" links then use that repository.
+
+The web interface only treats a release as an update for Windows when it carries the setup
+program under the name the build gives it (`VibepolloSetup.exe`), so publish it under that name.
+
+Two things in an official release come from keys that a fork does not have:
+
+* The installer and the programs are code signed. Yours will not be, unless you sign them.
+* The virtual gamepad driver is only bundled when its package is signed
+  (`SUNSHINE_BUNDLE_VHF_GAMEPAD_DRIVER`). Without it gamepads work through
+  [ViGEmBus](https://github.com/nefarius/ViGEmBus), which is preferred anyway when it is installed.
+
+The virtual display driver comes from its pinned release, already signed by its author, and needs
+nothing from you.
 
 ### Package
 

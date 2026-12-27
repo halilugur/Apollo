@@ -1,4 +1,60 @@
-# Vibepollo
+# Apollo
+
+> [!NOTE]
+> This repository continues [ClassicOldSong/Apollo](https://github.com/ClassicOldSong/Apollo) by building on
+> [Nonary/Vibepollo](https://github.com/Nonary/Vibepollo), the most actively developed descendant of Apollo.
+> Almost everything here is Vibepollo's work. What this fork changes is listed first; the README of Vibepollo
+> follows from [What is Vibepollo?](#what-is-vibepollo) on.
+
+## About this fork
+
+![The overview page of the web interface](docs/images/web-interface-overview.jpg)
+
+Version 1.0.0 is Vibepollo 2.18.9 (commit `227cd5ef7`) with these changes:
+
+- **A device that may only watch can no longer end the running app.** A paired device with just the permission
+  to view streams could terminate the app someone else was using, through the request that starts an app.
+  Ending an app now takes the permission to launch one. This was reported for Apollo as
+  [#1606](https://github.com/ClassicOldSong/Apollo/issues/1606).
+- **`SUNSHINE_CLIENT_FPS` is a whole number in compatibility mode**: `60` instead of `60.000000`
+  ([#1209](https://github.com/ClassicOldSong/Apollo/issues/1209)).
+- **Updates are looked for where the build was published.** The web interface had Vibepollo's repository
+  written into it, so any other build of this code would offer Vibepollo's installers as updates. It now uses the
+  same repository as the host's own update check.
+- **Installing and packaging work on a Turkish Windows.** Vibepollo's PowerShell scripts compare names without
+  regard to case. In a Turkish or Azerbaijani culture "I" and "i" are different letters, so those comparisons
+  fail: packaging stopped at the file name `LICENSE`, and the same kind of comparison is made by the scripts that
+  install the drivers. The scripts now run with the invariant culture.
+- **The tests build on Windows without a system-wide Boost.** They only compiled when Boost was installed
+  system-wide, and three of them only with a Linux compiler.
+- **One script builds it on Windows.** `scripts/windows_build.sh` configures, builds, tests and packages; see
+  [Building](docs/building.md).
+
+The program still calls itself Vibepollo, in its interface and in its installer. The name is in more than twenty
+thousand places: in file names, in what the tests expect, in the names its drivers have in Windows. Renaming it
+would break those and make every later merge from Vibepollo conflict.
+
+### How a build of this fork differs from a Vibepollo release
+
+It is built without Vibepollo's signing keys:
+
+- The installer and the programs are not code signed.
+- The virtual gamepad driver is not included, because its package would have to be signed by this fork. Gamepads
+  work through [ViGEmBus](https://github.com/nefarius/ViGEmBus), which Vibepollo prefers anyway when it is
+  installed.
+
+The virtual display driver is Vibepollo's own package, unchanged and signed by its author. Streaming to a browser
+is included.
+
+So far this fork has only been built and tested on Windows 11. Nothing was built or run on Linux or macOS, and the
+Linux installation command further down installs Vibepollo itself, not this fork.
+
+### Where this fork came from
+
+Before it adopted Vibepollo, this fork carried its own changes on top of Apollo: build fixes for the current
+MSYS2 toolchain, a guard against a crash of the SudoVDA display driver, and a reworked web interface. Vibepollo
+solves the same problems more thoroughly, so the fork continues from Vibepollo's code. The earlier work is still in
+the history, up to commit `f6a835c9`.
 
 ## What is Vibepollo?
 
