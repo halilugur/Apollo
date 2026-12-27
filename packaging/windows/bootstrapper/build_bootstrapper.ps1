@@ -4,6 +4,9 @@ param(
     [string]$BuildDir,
     [string]$MsiPath = "",
     [string]$OutputName = "",
+    # Shown as the company in the properties of the produced executables. It is the publisher of
+    # the build (SUNSHINE_PUBLISHER_NAME), so that a fork's installer does not carry upstream's name.
+    [string]$Publisher = "Nonary",
     [switch]$UninstallOnly,
     [switch]$SignWithSignPath,
     [switch]$DisableSignPath,
@@ -277,12 +280,15 @@ if ($UninstallOnly) {
     $assemblyInfoPath = Join-Path $artifactDir "VibepolloInstaller.AssemblyInfo.cs"
     $assemblyTitle = "Vibepollo Installer"
 }
+$assemblyCompany = if ([string]::IsNullOrWhiteSpace($Publisher)) { "Nonary" } else { $Publisher.Trim() }
+# The value ends up inside a C# string literal.
+$assemblyCompany = $assemblyCompany.Replace('\', '\\').Replace('"', '\"')
 $assemblyInfoContent = @(
     "using System.Reflection;",
     "[assembly: AssemblyTitle(""$assemblyTitle"")]",
     "[assembly: AssemblyDescription(""$assemblyTitle"")]",
     "[assembly: AssemblyProduct(""$assemblyTitle"")]",
-    "[assembly: AssemblyCompany(""Nonary"")]",
+    "[assembly: AssemblyCompany(""$assemblyCompany"")]",
     "[assembly: AssemblyVersion(""$assemblyVersion"")]",
     "[assembly: AssemblyFileVersion(""$assemblyVersion"")]",
     "[assembly: AssemblyInformationalVersion(""$informationalVersion"")]"

@@ -3,7 +3,8 @@
 # common cpack options
 # Branding: show Vibepollo by Nonary in installer UI
 set(CPACK_PACKAGE_NAME "Vibepollo")
-set(CPACK_PACKAGE_VENDOR "Nonary")
+# The vendor is whoever publishes the build: "Nonary" unless a fork sets its own publisher.
+set(CPACK_PACKAGE_VENDOR "${SUNSHINE_PUBLISHER_NAME}")
 set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION_NUMERIC})
 set(CPACK_PACKAGE_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
 set(CPACK_PACKAGE_VERSION_MINOR ${PROJECT_VERSION_MINOR})

@@ -143,7 +143,7 @@ target_compile_definitions(sunshine PRIVATE SUNSHINE_USE_DISPLAYDEVICE_LOGGING)
 set(SUNSHINE_UNINSTALL_UI_EXE "${CMAKE_BINARY_DIR}/uninstall.exe")
 add_custom_command(
     OUTPUT "${SUNSHINE_UNINSTALL_UI_EXE}"
-    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/packaging/windows/bootstrapper/build_bootstrapper.ps1" -BuildDir "${CMAKE_BINARY_DIR}" -UninstallOnly -OutputName "uninstall.exe" -DisableSignPath
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/packaging/windows/bootstrapper/build_bootstrapper.ps1" -BuildDir "${CMAKE_BINARY_DIR}" -Publisher "${SUNSHINE_PUBLISHER_NAME}" -UninstallOnly -OutputName "uninstall.exe" -DisableSignPath
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/cpack_artifacts/uninstall.exe" "${SUNSHINE_UNINSTALL_UI_EXE}"
     DEPENDS "${CMAKE_SOURCE_DIR}/packaging/windows/bootstrapper/build_bootstrapper.ps1"
             "${CMAKE_SOURCE_DIR}/packaging/windows/bootstrapper/VibeshineInstaller.cs"
@@ -196,7 +196,7 @@ set(SUNSHINE_BOOTSTRAPPER_SIGNPATH_ARGS -DisableSignPath)
 
 # Build custom elevated installer EXE that wraps the generated MSI
 add_custom_target(package_installer
-    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/packaging/windows/bootstrapper/build_bootstrapper.ps1" -BuildDir "${CMAKE_BINARY_DIR}" -MsiPath "${CMAKE_BINARY_DIR}/cpack_artifacts/${PROJECT_NAME}.msi" ${SUNSHINE_BOOTSTRAPPER_SIGNPATH_ARGS}
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/packaging/windows/bootstrapper/build_bootstrapper.ps1" -BuildDir "${CMAKE_BINARY_DIR}" -Publisher "${SUNSHINE_PUBLISHER_NAME}" -MsiPath "${CMAKE_BINARY_DIR}/cpack_artifacts/${PROJECT_NAME}.msi" ${SUNSHINE_BOOTSTRAPPER_SIGNPATH_ARGS}
     DEPENDS package_msi
     COMMENT "Building custom installer executable"
 )
