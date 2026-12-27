@@ -79,11 +79,25 @@ find_tool() {
   return 1
 }
 
+warn_if_tree_looks_modified() {
+  # MSYS2's git does not read the settings of Git for Windows. A tree that was checked out by
+  # Git for Windows with core.autocrlf looks entirely modified to it, and the build then labels
+  # the installer "<version>-dirty".
+  local changed
+  changed="$(git -C "$source_dir" status --porcelain --untracked-files=no 2>/dev/null | wc -l)"
+  if (( changed > 100 )); then
+    echo "warning: $(command -v git) sees $changed modified files in $source_dir." >&2
+    echo "         If the tree was checked out by another git with core.autocrlf, run" >&2
+    echo "         'git config core.autocrlf true' in it; otherwise the build is labelled dirty." >&2
+  fi
+}
+
 step_configure() {
   if [[ -z "${BUILD_VERSION:-}" ]]; then
     echo "Set BUILD_VERSION, for example: BUILD_VERSION=1.0.0 $0 configure" >&2
     exit 1
   fi
+  warn_if_tree_looks_modified
   local dotnet npm
   dotnet="$(find_tool "${DOTNET:-}" dotnet)" || { echo "dotnet was not found; install the .NET SDK or set DOTNET." >&2; exit 1; }
   npm="$(find_tool "${NPM:-}" npm.cmd npm)" || { echo "npm was not found; install Node.js or set NPM." >&2; exit 1; }

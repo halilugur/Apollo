@@ -340,6 +340,10 @@ Things that are easy to trip over:
   .\scripts\download_webrtc_release.ps1 -ManifestPath .\third-party\webrtc-artifacts\windows-x64.json -OutDir C:\deps\webrtc
   ```
 
+* **Two gits.** Git for Windows turns on `core.autocrlf` in its own system settings, which the
+  `git` of MSYS2 does not read. If you cloned with one and build with the other, MSYS2's git sees
+  every text file as modified and the installer calls itself `v1.0.0-dirty`. Run
+  `git config core.autocrlf true` in the repository, so that both agree.
 * **File versions.** The fixed file version of the Windows binaries counts two-minute steps from
   the tag of the version being built (`v1.0.0`) or, when there is no such tag, from the commit
   that is checked out. A build directory remembers the last value and refuses to go backwards,
@@ -356,6 +360,9 @@ the release notes of both web interfaces, and their "report a bug" links then us
 
 The web interface only treats a release as an update for Windows when it carries the setup
 program under the name the build gives it (`VibepolloSetup.exe`), so publish it under that name.
+
+`PUBLISHER_NAME` (`SUNSHINE_PUBLISHER_NAME` in CMake, by default the repository owner) is what
+Windows shows as the publisher of the installed program and as the company of the setup program.
 
 Two things in an official release come from keys that a fork does not have:
 
