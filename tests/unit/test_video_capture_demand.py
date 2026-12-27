@@ -103,6 +103,7 @@ struct display_t {
   DXGI_RATIONAL client_frame_rate_strict {0, 0};
   DXGI_RATIONAL display_refresh_rate {0, 1};
   int display_refresh_rate_rounded = 0;
+  std::uint64_t recovery_capture_instance = 0;
   explicit display_t(const config_t &config) {
     display_refresh_rate = desktop_refresh;
     display_refresh_rate_rounded = desktop_refresh_rounded;
@@ -134,6 +135,8 @@ int failures = 0;
 void check(bool value, const char *label) {
   if (!value) { ++failures; std::cerr << "FAIL: " << label << '\n'; }
 }
+// Only called by the capture callback when the host compiler defines _WIN32.
+void observe_recovery_capture_frame(const std::string &, std::uint64_t) {}
 struct run_t {
   std::vector<capture_ctx_t> capture_ctxs;
   std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue = std::make_shared<safe::queue_t<capture_ctx_t>>(30);
