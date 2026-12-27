@@ -3,3 +3,7 @@ Dockerfile text eol=lf
 *.dockerfile text eol=lf
 *flatpak-lint-*.json text eol=lf
 *.sh text eol=lf
+
+# written by the web build (generate-tokens.mjs) with LF line endings
+src_assets/common/assets/web/generated/tokens.ts text eol=lf
+src_assets/common/assets/web/styles/tokens.css text eol=lf
