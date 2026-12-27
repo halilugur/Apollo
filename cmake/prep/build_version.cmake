@@ -212,6 +212,12 @@ endif()
 # Ensure we always have a commit hash for comparison logic in the UI.
 # Prefer the CI provided env COMMIT. If not present, fall back to querying git directly.
 if((NOT DEFINED GITHUB_COMMIT) OR (GITHUB_COMMIT STREQUAL ""))
+    # Git is only looked up by the version detection above, which an explicit
+    # BUILD_VERSION skips. Without this the fallback silently did nothing there,
+    # and such a build reported an empty commit.
+    if(NOT GIT_EXECUTABLE)
+        find_package(Git QUIET)
+    endif()
     if(GIT_EXECUTABLE)
         execute_process(
             COMMAND ${GIT_EXECUTABLE} rev-parse HEAD
