@@ -1,6 +1,12 @@
 # Immutable upstream package contract shared by the build and elevated installer.
 # Kernel files are copied unchanged from the signed release; this script never
 # enables test signing or imports a publisher certificate.
+
+# Regular expressions, wildcards and case conversion follow the culture of whoever runs this
+# script. In Turkish and Azerbaijani "I" and "i" are different letters, so that there
+# 'DISPLAY' -match 'display' and 'Driver.INF' -like '*.inf' are both false.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
+
 $UsbIpVersion = '0.9.8.1'
 $UsbIpReleaseTag = 'v.0.9.8.1'
 $UsbIpInstallerName = 'USBip-0.9.8.1-x64.exe'

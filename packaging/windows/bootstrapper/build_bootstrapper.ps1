@@ -17,6 +17,11 @@ param(
     [string]$SignPathMsiArtifactConfigurationSlug = $(if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG)) { "msi-file-apollo" } else { $env:SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG })
 )
 
+# Regular expressions, wildcards and case conversion follow the culture of whoever runs this
+# script. In Turkish and Azerbaijani "I" and "i" are different letters, so that there
+# 'DISPLAY' -match 'display' and 'Driver.INF' -like '*.inf' are both false.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
+
 $ErrorActionPreference = "Stop"
 
 function Resolve-PathStrict([string]$Path) {

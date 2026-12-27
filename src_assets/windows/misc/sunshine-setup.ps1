@@ -14,6 +14,11 @@ param(
     [switch]$Silent
 )
 
+# Regular expressions, wildcards and case conversion follow the culture of whoever runs this
+# script. In Turkish and Azerbaijani "I" and "i" are different letters, so that there
+# 'DISPLAY' -match 'display' and 'Driver.INF' -like '*.inf' are both false.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
+
 # Constants
 $DocsUrl = "https://github.com/Nonary/Vibepollo"
 

@@ -2,6 +2,11 @@ param(
     [string]$InstallVirtualDisplayDriver = ''
 )
 
+# Regular expressions, wildcards and case conversion follow the culture of whoever runs this
+# script. In Turkish and Azerbaijani "I" and "i" are different letters, so that there
+# 'DISPLAY' -match 'display' and 'Driver.INF' -like '*.inf' are both false.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
+
 $ErrorActionPreference = 'Stop'
 
 # Windows PowerShell 5.1 treats UTF-8 files without a BOM as ANSI when using
