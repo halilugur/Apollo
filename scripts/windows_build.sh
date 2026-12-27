@@ -180,7 +180,16 @@ step_installer() {
   ls -l "$build_dir"/cpack_artifacts/*.exe
 }
 
+refresh_git_index() {
+  # Different gits record file times differently. If the tree was last touched by another git
+  # than the one on PATH here, this one sees stale index entries. A git that the build starts
+  # while another holds the index lock then reports the tree as modified, and the installer is
+  # labelled "<version>-dirty" although nothing changed.
+  git -C "$source_dir" update-index -q --refresh >/dev/null 2>&1 || true
+}
+
 (( $# )) || set -- configure build test
+refresh_git_index
 for step in "$@"; do
   case "$step" in
     configure|build|test|package|installer)
