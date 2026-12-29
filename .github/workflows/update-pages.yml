@@ -16,6 +16,8 @@ concurrency:
 jobs:
   build:
     name: Assemble Pages site
+    # This is the Vibepollo website; forks do not have Pages enabled and must not publish a copy of it.
+    if: github.repository == 'Nonary/Vibepollo'
     runs-on: ubuntu-latest
     permissions:
       contents: read

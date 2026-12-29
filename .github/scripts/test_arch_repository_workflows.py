@@ -58,6 +58,10 @@ class ArchRepositoryWorkflowTest(unittest.TestCase):
         )
 
         self.assertNotIn("LizardByte", text)
+        self.assertEqual(workflow["jobs"]["build"]["if"], "github.repository == 'Nonary/Vibepollo'")
+        # A skipped build also skips the deployment.
+        self.assertEqual(workflow["jobs"]["deploy"]["needs"], "build")
+        self.assertNotIn("if", workflow["jobs"]["deploy"])
         self.assertEqual(workflow["jobs"]["build"]["permissions"]["contents"], "read")
         self.assertEqual(workflow["jobs"]["deploy"]["permissions"]["pages"], "write")
         self.assertEqual(workflow["jobs"]["deploy"]["permissions"]["id-token"], "write")
@@ -73,6 +77,8 @@ class ArchRepositoryWorkflowTest(unittest.TestCase):
             ROOT / ".github" / "workflows" / "publish-arch-repository.yml"
         ).read_text(encoding="utf-8")
 
+        self.assertTrue(job["if"].startswith("github.repository == 'Nonary/Vibepollo' && ("))
+        self.assertTrue(job["if"].endswith(")"))
         self.assertEqual(job["permissions"]["contents"], "write")
         self.assertEqual(job["permissions"]["actions"], "write")
         self.assertEqual(job["environment"], "arch-repository")

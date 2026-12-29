@@ -20,7 +20,10 @@ concurrency:
 jobs:
   publish:
     name: Sign and publish Arch package
-    if: github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # Forks have neither the signing key nor the published package, so the hourly run would only fail there.
+    if: >-
+      github.repository == 'Nonary/Vibepollo' &&
+      (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
     container:
       image: archlinux/archlinux:base-devel
