@@ -1,0 +1,137 @@
+---
+# Builds this fork's Windows installer from an existing version tag and attaches it to a draft
+# release. Vibepollo's own path (ci.yml, then sign-release.yml) needs a signing service, a private
+# runtime and a private symbol repository, none of which a fork has.
+#
+# It runs from the default branch on purpose: on a tag ref ci-windows.yml would also try to publish
+# debug symbols to Vibepollo's private repository.
+name: Build unsigned Windows release
+permissions: {}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to build
+        required: true
+        default: v1.0.0
+        type: string
+      build_tests:
+        description: Also build and run the Windows tests
+        type: boolean
+        default: true
+
+run-name: Build unsigned Windows release ${{ inputs.release_tag }}
+
+concurrency:
+  group: unsigned-windows-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve version tag
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve tag
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a stable version tag such as v1.0.0, got '$RELEASE_TAG'."
+            exit 1
+          fi
+          if ! commit="$(git rev-parse --verify --quiet "refs/tags/${RELEASE_TAG}^{commit}")"; then
+            echo "::error::Tag '$RELEASE_TAG' does not exist."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" HEAD; then
+            echo "::error::Tag '$RELEASE_TAG' is not part of the default branch."
+            exit 1
+          fi
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+          echo "version=${RELEASE_TAG#v}" >>"$GITHUB_OUTPUT"
+
+  build:
+    name: Build installer
+    needs: resolve
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/ci-windows.yml
+    with:
+      release_commit: ${{ needs.resolve.outputs.commit }}
+      release_version: ${{ needs.resolve.outputs.version }}
+      release_tag: ${{ inputs.release_tag }}
+      build_only: false
+      build_tests: ${{ inputs.build_tests }}
+      use_self_hosted: false
+      require_signpath_signing: false
+      require_truehdr_runtime: false
+      publish_symbols: false
+      upload_symbols_artifact: false
+      release_artifact_retention_days: 7
+      symbol_product_name: Vibepollo
+      symbol_release_prefix: polo
+
+  draft:
+    name: Attach installer to draft release
+    needs:
+      - resolve
+      - build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download installer
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: build-Windows
+          path: release
+
+      - name: Create or update draft release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # The web UI only treats a release as an update when the installer has exactly this name.
+          test -s VibepolloSetup.exe
+          sha256sum VibepolloSetup.exe >SHA256SUMS.txt
+          assets=(VibepolloSetup.exe SHA256SUMS.txt release-provenance.json)
+
+          if is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$is_draft" != "true" ]]; then
+              echo "::error::Release '$RELEASE_TAG' is already published; its files are not replaced."
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          else
+            {
+              echo "Windows installer built by [GitHub Actions]($RUN_URL) from \`$RELEASE_TAG\` ($RELEASE_COMMIT)."
+              echo
+              echo "The installer is not code-signed, so Windows SmartScreen may show a warning."
+            } >../notes.md
+            gh release create "$RELEASE_TAG" "${assets[@]}" --draft --verify-tag \
+              --title "Apollo $RELEASE_VERSION" --notes-file ../notes.md
+          fi
+          echo "Draft release '$RELEASE_TAG' now holds the installer. Publish it from the Releases page." >>"$GITHUB_STEP_SUMMARY"
